@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { scanTestDiff } from "./core/diff-tests.js";
+import { parseFlags } from "./core/flags.js";
+import { isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot } from "./core/paths.js";
 import { syncSkills } from "./core/skill-sync.js";
@@ -13,8 +16,11 @@ import {
   resolveActiveTask,
   resolveSessionId,
   startTask,
+  useTask,
 } from "./core/task.js";
 import { runAgyHook } from "./hooks/agy.js";
+
+export { parseFlags };
 
 const HELP_TEXT = `TrellisX (tlx) — Lean AI-native coding harness (MVP-0)
 
@@ -24,7 +30,9 @@ Usage:
 
   tlx task create <slug> [--title "..."] [--session <id>]
       Create a new task in planning state with plan.md template
-  tlx task start [slug] [--force] [--session <id>]
+  tlx task use <slug> [--session <id>]
+      Bind an existing active task to the current session (Handoff continuation)
+  tlx task start [slug] [--session <id>]
       Flip task status planning -> building after plan.md approval
   tlx task current [--session <id>]
       Show active task for current session
@@ -33,41 +41,22 @@ Usage:
   tlx task archive [slug] [--session <id>]
       Move task to archive/ and append 1-line entry to archive/index.md
 
-  tlx spec match [paths...]
-      Route relevant Specs via covers: (explicit paths in Plan, or git diff when omitted)
-  tlx spec check
-      Check stale Specs since last git commit / .ack.json + report unmapped areas
+  tlx spec match [paths...] [--base <ref>] [--session <id>]
+      Route relevant Specs via covers: (explicit paths in Plan, or task/git diff when omitted)
+  tlx spec check [--base <ref>] [--session <id>]
+      Check stale Specs via content hash (.ack.json) / git fallback + report unmapped areas
   tlx spec ack <spec-path>
-      Record current HEAD in .trellis/spec/.ack.json to clear staleness
+      Record normalized content hashes in .trellis/spec/.ack.json (works before commit)
 
-  tlx diff-tests [--base <ref>]
+  tlx diff-tests [--base <ref>] [--session <id>]
       Deterministic scan of modified/deleted existing test assertions in git diff
 
   tlx skill sync
-      Project enabled .trellis/skills/* into .agents/skills/ and .agent/skills/
+      Project enabled .trellis/skills/* into .agents/skills/
 
-  tlx hook <pre-invocation|pre-tool-use>
+  tlx hook <pre-invocation|pre-tool-use|stop>
       Antigravity hook runner (reads JSON from stdin, writes JSON to stdout)
 `;
-
-function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
-  const positional: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < args.length; i += 1) {
-    const tok = args[i];
-    if (tok === "--force" || tok === "-f" || tok === "--help" || tok === "-h" || tok === "--json") {
-      flags[tok.replace(/^-+/, "")] = true;
-    } else if (tok.startsWith("--") && i + 1 < args.length && !args[i + 1].startsWith("--")) {
-      flags[tok.slice(2)] = args[i + 1];
-      i += 1;
-    } else if (tok.startsWith("--")) {
-      flags[tok.slice(2)] = true;
-    } else {
-      positional.push(tok);
-    }
-  }
-  return { positional, flags };
-}
 
 function requireRepoRoot(): string {
   const root = findRepoRoot(process.cwd());
@@ -83,6 +72,37 @@ function readAllStdin(): string {
   } catch {
     return "";
   }
+}
+
+export function resolveDefaultBaseCommit(
+  repoRoot: string,
+  explicitBase: string | boolean | undefined,
+  sessionId: string,
+): { baseCommit: string | null; warning?: string } {
+  if (typeof explicitBase === "string" && explicitBase.trim()) {
+    const ref = explicitBase.trim();
+    if (!isGitRepo(repoRoot)) {
+      throw new Error(`Cannot use --base "${ref}" outside a git repository.`);
+    }
+    const resolved = resolveGitCommit(repoRoot, ref);
+    if (!resolved) {
+      throw new Error(`Invalid --base ref "${ref}": not a valid git commit.`);
+    }
+    return { baseCommit: resolved };
+  }
+  const active = resolveActiveTask(repoRoot, undefined, sessionId);
+  const taskBase = active?.record.baseCommit ?? null;
+  if (!taskBase || !isGitRepo(repoRoot)) {
+    return { baseCommit: null };
+  }
+  const resolved = resolveGitCommit(repoRoot, taskBase);
+  if (!resolved) {
+    return {
+      baseCommit: null,
+      warning: `Task baseCommit ${taskBase.slice(0, 8)} no longer exists (rebased/amended); fell back to HEAD working tree.`,
+    };
+  }
+  return { baseCommit: resolved };
 }
 
 function main(): void {
@@ -110,6 +130,9 @@ function main(): void {
     if (res.created.length > 0) console.log(`  Created/Updated: ${res.created.join(", ")}`);
     if (res.skipped.length > 0) console.log(`  Skipped (exists): ${res.skipped.join(", ")}`);
     console.log(`  Synced skills (${res.syncedSkills.length}): ${res.syncedSkills.join(", ")}`);
+    for (const w of res.warnings) {
+      console.warn(`  Warning: ${w}`);
+    }
     if (res.created.includes(".agent/hooks.json")) {
       console.log("  Note: .agent/hooks.json changed — open a new Agent session so the updated hooks take effect.");
     }
@@ -125,7 +148,7 @@ function main(): void {
 
     if (sub === "create") {
       const slug = positional[0];
-      if (!slug) throw new Error("Usage: tlx task create <slug> [--title \"...\"]");
+      if (!slug) throw new Error('Usage: tlx task create <slug> [--title "..."]');
       const title = typeof flags.title === "string" ? flags.title : undefined;
       const created = createTask(repoRoot, slug, title, sessionId);
       console.log(`Created task: ${created.relDir} (status: ${created.record.status})`);
@@ -133,11 +156,16 @@ function main(): void {
       return;
     }
 
+    if (sub === "use") {
+      const slug = positional[0];
+      if (!slug) throw new Error("Usage: tlx task use <slug>");
+      const bound = useTask(repoRoot, slug, sessionId);
+      console.log(`Attached session (${sessionId}) to: ${bound.relDir} [${bound.record.status}]`);
+      return;
+    }
+
     if (sub === "start") {
-      const started = startTask(repoRoot, positional[0], {
-        sessionId,
-        force: Boolean(flags.force || flags.f),
-      });
+      const started = startTask(repoRoot, positional[0], { sessionId });
       console.log(`Started task: ${started.relDir} (status: ${started.record.status})`);
       return;
     }
@@ -171,16 +199,24 @@ function main(): void {
       return;
     }
 
-    throw new Error(`Unknown task subcommand "${sub || ""}". Expected: create | start | current | list | archive`);
+    throw new Error(`Unknown task subcommand "${sub || ""}". Expected: create | use | start | current | list | archive`);
   }
 
   if (cmd === "spec") {
     const sub = rest[0];
-    const { positional } = parseFlags(rest.slice(1));
+    const { positional, flags } = parseFlags(rest.slice(1));
+    const sessionId = typeof flags.session === "string" ? flags.session : resolveSessionId();
 
     if (sub === "match") {
-      const res = matchSpecs(repoRoot, positional);
-      console.log(`Spec Match (mode: ${res.mode}, targets: ${res.targets.length})`);
+      let baseCommit: string | null = null;
+      if (positional.length === 0 || typeof flags.base === "string") {
+        const resolved = resolveDefaultBaseCommit(repoRoot, flags.base, sessionId);
+        if (resolved.warning) console.warn(`Warning: ${resolved.warning}`);
+        baseCommit = resolved.baseCommit;
+      }
+      const res = matchSpecs(repoRoot, positional, { baseCommit });
+      const baseLabel = res.mode === "git-diff" && res.baseCommit ? `, base: ${res.baseCommit.slice(0, 8)}` : "";
+      console.log(`Spec Match (mode: ${res.mode}, targets: ${res.targets.length}${baseLabel})`);
       if (res.matched.length === 0) {
         console.log("  Matched scoped Specs: (none)");
       } else {
@@ -196,14 +232,19 @@ function main(): void {
     }
 
     if (sub === "check") {
-      const res = checkSpecs(repoRoot);
+      const resolved = resolveDefaultBaseCommit(repoRoot, flags.base, sessionId);
+      if (resolved.warning) console.warn(`Warning: ${resolved.warning}`);
+      const res = checkSpecs(repoRoot, { baseCommit: resolved.baseCommit });
       if (res.stale.length === 0) {
         console.log(`Spec Check: all ${res.checkedCount} scoped spec(s) are up to date.`);
       } else {
         console.log(`Spec Check: ${res.stale.length}/${res.checkedCount} scoped spec(s) may be stale:`);
         for (const entry of res.stale) {
-          const baseLabel = entry.baseCommit ? entry.baseCommit.slice(0, 8) : "working-tree";
-          console.log(`- ${entry.spec} (base: ${baseLabel})`);
+          const basisLabel =
+            entry.basis === "content-hash"
+              ? "content-hash"
+              : `git:${entry.baseCommit ? entry.baseCommit.slice(0, 8) : "working-tree"}`;
+          console.log(`- ${entry.spec} (${basisLabel})`);
           if (entry.note) console.log(`    note: ${entry.note}`);
           console.log(`    changed: ${entry.changedFiles.join(", ")}`);
         }
@@ -221,7 +262,9 @@ function main(): void {
       const target = positional[0];
       if (!target) throw new Error("Usage: tlx spec ack <spec-path>");
       const acked = ackSpec(repoRoot, target);
-      console.log(`Acked ${acked.specRelPath} at ${acked.commit.slice(0, 8)} (.trellis/spec/.ack.json)`);
+      console.log(
+        `Acked ${acked.specRelPath} (specHash=${acked.specHash.slice(0, 8)}, files=${acked.fileCount}) -> .trellis/spec/.ack.json`,
+      );
       return;
     }
 
@@ -230,15 +273,19 @@ function main(): void {
 
   if (cmd === "diff-tests") {
     const { flags } = parseFlags(rest);
-    const baseRef = typeof flags.base === "string" ? flags.base : undefined;
-    const res = scanTestDiff(repoRoot, baseRef);
-    console.log("Test Assertion Diff Audit:");
+    const sessionId = typeof flags.session === "string" ? flags.session : resolveSessionId();
+    const resolved = resolveDefaultBaseCommit(repoRoot, flags.base, sessionId);
+    if (resolved.warning) console.warn(`Warning: ${resolved.warning}`);
+    const res = scanTestDiff(repoRoot, resolved.baseCommit);
+    const baseLabel = res.baseRef ? ` (base: ${res.baseRef.slice(0, 8)})` : "";
+    console.log(`Test Assertion Diff Audit${baseLabel}:`);
     if (res.modifiedExistingTests.length === 0) {
       console.log("  Modified/deleted existing tests: none");
     } else {
       console.log("  WARNING — Modified/deleted existing tests:");
       for (const item of res.modifiedExistingTests) {
-        console.log(`  - ${item.file} (removed lines: ${item.removedLineCount})`);
+        const tag = item.deletedEntireFile ? " [DELETED FILE]" : "";
+        console.log(`  - ${item.file}${tag} (removed lines: ${item.removedLineCount})`);
         for (const line of item.suspectedAssertionLines) {
           console.log(`      - ${line}`);
         }
@@ -258,6 +305,9 @@ function main(): void {
       if (res.removedStale.length > 0) {
         console.log(`Removed stale projections: ${res.removedStale.join(", ")}`);
       }
+      if (res.skippedManual.length > 0) {
+        console.warn(`Warning: Preserved manual same-name skill(s): ${res.skippedManual.join(", ")}`);
+      }
       return;
     }
     throw new Error(`Unknown skill subcommand "${sub || ""}". Expected: sync`);
@@ -266,10 +316,22 @@ function main(): void {
   throw new Error(`Unknown command "${cmd}". Run \`tlx --help\` for usage.`);
 }
 
-try {
-  main();
-} catch (err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`tlx error: ${msg}\n`);
-  process.exit(1);
+function isDirectCliRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(fs.realpathSync(entry)).href === import.meta.url;
+  } catch {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  }
+}
+
+if (isDirectCliRun()) {
+  try {
+    main();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`tlx error: ${msg}\n`);
+    process.exit(1);
+  }
 }

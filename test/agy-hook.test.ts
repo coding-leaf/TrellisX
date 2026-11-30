@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { initProject } from "../src/core/init.js";
-import { createTask, startTask } from "../src/core/task.js";
-import { handlePreInvocation, handlePreToolUse } from "../src/hooks/agy.js";
+import { ackSpec } from "../src/core/spec.js";
+import { createTask, startTask, useTask } from "../src/core/task.js";
+import {
+  handlePreInvocation,
+  handlePreToolUse,
+  handleStop,
+  resolveHookRepoRoot,
+  rewriteSessionCommand,
+  runAgyHook,
+} from "../src/hooks/agy.js";
+import { TEMPLATE_AGENTS_MD, TEMPLATE_AGY_HOOKS_JSON } from "../src/templates/content.js";
 
 function makeRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-hook-test-"));
@@ -13,118 +23,96 @@ function makeRepo(): string {
   return dir;
 }
 
-test("AGY hook: zero injection w/o task, 1-2 line w/ task, planning whitelist, anti-same-turn start, subagent exemption", () => {
+test("hooks.json matcher glue integration covers every write/replace/command/swarm/subagent tool name and Stop hook", () => {
+  const parsed = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as {
+    trellisx: {
+      PreToolUse: Array<{ matcher: string }>;
+      Stop: Array<{ type: string; command: string }>;
+    };
+  };
+  const matcherRe = new RegExp(parsed.trellisx.PreToolUse[0].matcher, "i");
+
+  for (const toolName of [
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "run_command",
+    "bash",
+    "swarm",
+    "invoke_subagent",
+  ]) {
+    assert.equal(matcherRe.test(toolName), true, `matcher must match ${toolName}`);
+  }
+
+  assert.equal(parsed.trellisx.Stop[0]?.command, "tlx hook stop");
+  assert.match(TEMPLATE_AGENTS_MD, /tlx spec match/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx spec check/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx diff-tests/);
+});
+
+test("1A Handoff: unbound session gets 1-line hint ONCE without lock, then tlx task use attaches cleanly", () => {
   const repo = makeRepo();
   try {
-    // 1. No active task -> zero injection
-    const emptyInv = handlePreInvocation(repo, { conversationId: "main-1", cwd: repo });
-    assert.deepEqual(emptyInv, {});
+    // Session A creates task in planning
+    const created = createTask(repo, "checkout-fix", "Fix checkout", "sess-A");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
 
-    // 2. Create task in main-1 (turn 1)
-    const created = createTask(repo, "checkout-fix", "Fix checkout", "main-1");
+    // Session B opens unbound -> gets 1-line hint ONCE, then {} on subsequent turns
+    const hint1 = handlePreInvocation(repo, { conversationId: "sess-B", cwd: repo, lastUserInput: "quick question" });
+    const hintMsg = hint1.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.match(hintMsg, /checkout-fix \(planning\)/);
+    assert.match(hintMsg, /tlx task use/);
 
-    // 3. Planning phase blocks editing business code with clear reason
-    const denyBiz = handlePreToolUse(repo, {
-      conversationId: "main-1",
+    const hint2 = handlePreInvocation(repo, { conversationId: "sess-B", cwd: repo, lastUserInput: "another question" });
+    assert.deepEqual(hint2, {});
+
+    // Unbound Session B is NOT locked by Session A's planning task
+    const allowUnrelated = handlePreToolUse(repo, {
+      conversationId: "sess-B",
       cwd: repo,
-      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/checkout.ts") } },
+      toolCall: { name: "replace_file_content", args: { TargetFile: path.join(repo, "src/other.ts") } },
+    });
+    assert.equal(allowUnrelated.decision, "allow");
+
+    // Session B explicitly runs `tlx task use checkout-fix` -> now inherits planning lock!
+    useTask(repo, "checkout-fix", "sess-B");
+    const denyBiz = handlePreToolUse(repo, {
+      conversationId: "sess-B",
+      cwd: repo,
+      toolCall: { name: "replace_file_content", args: { TargetFile: path.join(repo, "src/checkout.ts") } },
     });
     assert.equal(denyBiz.decision, "deny");
     assert.match(denyBiz.reason || "", /planning phase/);
 
-    // 4. Planning phase WHITELISTS task dir (plan.md & research/*.md) and files outside repo
-    const allowPlan = handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "plan.md") } },
-    });
-    assert.equal(allowPlan.decision, "allow");
-
-    const allowResearch = handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "research/trace.md") } },
-    });
-    assert.equal(allowResearch.decision, "allow");
-
-    const allowOutside = handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "write_file", args: { Path: path.join(os.tmpdir(), "artifact.md") } },
-    });
-    assert.equal(allowOutside.decision, "allow");
-
-    // 5. Fill plan.md, then attempt SAME-TURN `tlx task start` -> MUST DENY!
-    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan: Fix checkout\n\nReady.\n", "utf8");
-    const denySameTurn = handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "run_command", args: { CommandLine: "tlx task start checkout-fix" } },
-    });
-    assert.equal(denySameTurn.decision, "deny");
-    assert.match(denySameTurn.reason || "", /same turn/);
-
-    // 6. Parallel window-2 has NO task -> NOT blocked by main-1's planning gate!
-    const allowWindow2 = handlePreToolUse(repo, {
-      conversationId: "window-2",
-      cwd: repo,
-      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/other.ts") } },
-    });
-    assert.equal(allowWindow2.decision, "allow");
-
-    // 7. Next user turn in main-1 -> injects concise status & unlocks `tlx task start` with session bridge
-    const turn2Inv = handlePreInvocation(repo, { conversationId: "main-1", cwd: repo });
-    const msg = turn2Inv.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-    assert.match(msg, /task=checkout-fix/);
-    assert.match(msg, /status=planning/);
-
+    // Session B approves & starts without triggering false same-turn block (since planWrittenTurn was cleared by useTask)
     const allowStart = handlePreToolUse(repo, {
-      conversationId: "main-1",
+      conversationId: "sess-B",
       cwd: repo,
       toolCall: { name: "run_command", args: { CommandLine: "tlx task start checkout-fix" } },
     });
     assert.equal(allowStart.decision, "allow");
-    assert.match(String(allowStart.overwrite?.CommandLine || ""), /TLX_SESSION_ID='main-1'/);
-
-    // 8. Subagent spawned from main-1 is exempt from main-session status & planning gates
-    handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Prompt: "inspect" } },
-    });
-    const childInv = handlePreInvocation(repo, { conversationId: "child-sub-1", cwd: repo });
-    assert.deepEqual(childInv, {});
-    const childEdit = handlePreToolUse(repo, {
-      conversationId: "child-sub-1",
-      cwd: repo,
-      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/checkout.ts") } },
-    });
-    assert.equal(childEdit.decision, "allow");
-
-    // 9. Flip to building -> main-1 business code edit is now allowed
-    startTask(repo, "checkout-fix", { sessionId: "main-1" });
-    const allowBizAfterStart = handlePreToolUse(repo, {
-      conversationId: "main-1",
-      cwd: repo,
-      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/checkout.ts") } },
-    });
-    assert.equal(allowBizAfterStart.decision, "allow");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
 
-test("AGY hook: deduplicates PreInvocation within same user turn and blocks same-turn start across multi-tool loops", () => {
+test("anti-same-turn start blocks even with --force, POSIX uses export, and tail-chunk reads >64KB transcripts", () => {
   const repo = makeRepo();
-  const transcriptFile = path.join(repo, ".trellis/.runtime/mock-transcript.jsonl");
+  const transcriptFile = path.join(repo, ".trellis/.runtime/large-transcript.jsonl");
   try {
-    // User Turn 1 (step_index 0)
     fs.mkdirSync(path.dirname(transcriptFile), { recursive: true });
-    fs.writeFileSync(
-      transcriptFile,
-      JSON.stringify({ step_index: 0, source: "USER", type: "USER_INPUT", content: "audit repo" }) + "\n",
-      "utf8",
-    );
+    // Build a >80KB transcript so tail-chunk reading is exercised
+    const padding = "x".repeat(4000);
+    const lines: string[] = [
+      JSON.stringify({ step_index: 0, source: "USER", type: "USER_INPUT", content: "start" }),
+    ];
+    for (let i = 1; i <= 22; i += 1) {
+      lines.push(JSON.stringify({ step_index: i, source: "MODEL", type: "TOOL_CALL", content: padding }));
+    }
+    lines.push(JSON.stringify({ step_index: 23, source: "USER", type: "USER_INPUT", content: "audit repo" }));
+    fs.writeFileSync(transcriptFile, lines.join("\n") + "\n", "utf8");
 
     const basePayload = {
       conversationId: "main-loop",
@@ -133,72 +121,409 @@ test("AGY hook: deduplicates PreInvocation within same user turn and blocks same
       transcriptPath: transcriptFile,
     };
 
-    // Call 1 in turn 1: no active task -> 0 injection
     assert.deepEqual(handlePreInvocation(repo, basePayload), {});
-
-    // Create task and fill plan.md during turn 1
     const created = createTask(repo, "audit-1", "Audit 1", "main-loop");
-    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan: Audit 1\n\nFilled.\n", "utf8");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nFilled.\n", "utf8");
     handlePreToolUse(repo, {
       ...basePayload,
       toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "plan.md") } },
     });
 
-    // Call 2 in turn 1: task now exists -> injects ONCE
-    const firstInject = handlePreInvocation(repo, basePayload);
-    assert.match(firstInject.injectSteps?.[0]?.systemMessage?.systemMessage || "", /status=planning/);
-
-    // Calls 3..12 in the SAME turn (10 model tool loops) -> MUST deduplicate to {} every single time!
+    // Injects ONCE, then deduplicates across 10 tool loops in the same turn
+    assert.match(handlePreInvocation(repo, basePayload).injectSteps?.[0]?.systemMessage?.systemMessage || "", /planning/);
     for (let i = 0; i < 10; i += 1) {
       assert.deepEqual(handlePreInvocation(repo, basePayload), {});
     }
 
-    // Attempting `tlx task start` after 10 tool loops in the SAME turn -> MUST STILL BE DENIED!
-    const stillSameTurn = handlePreToolUse(repo, {
+    // Even with --force (before OR after slug) or re-running `useTask` in the same turn, self-approval is STILL denied!
+    useTask(repo, "audit-1", "main-loop");
+    const denyForce = handlePreToolUse(repo, {
       ...basePayload,
-      toolCall: { name: "run_command", args: { CommandLine: "tlx task start audit-1" } },
+      toolCall: { name: "run_command", args: { CommandLine: "tlx task start audit-1 --force" } },
     });
-    assert.equal(stillSameTurn.decision, "deny");
-    assert.match(stillSameTurn.reason || "", /same turn/);
+    assert.equal(denyForce.decision, "deny");
+    assert.match(denyForce.reason || "", /same turn/);
 
-    // User Turn 2 arrives (new USER_INPUT step_index 25, even with identical short text "ok")
-    fs.appendFileSync(
-      transcriptFile,
-      JSON.stringify({ step_index: 25, source: "USER", type: "USER_INPUT", content: "ok" }) + "\n",
+    // Flag-before-slug on an untouched task from an unbound session MUST still extract slug and deny placeholder
+    createTask(repo, "untouched-1", "Untouched", "other-sess");
+    const denyFlagFirst = handlePreToolUse(repo, {
+      conversationId: "unbound-sess",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "tlx task start --force untouched-1" } },
+    });
+    assert.equal(denyFlagFirst.decision, "deny");
+    assert.match(denyFlagFirst.reason || "", /template placeholder/);
+
+    // Oversized (>4KB) first lines in transcript.jsonl MUST still classify USER_INPUT vs child [Message] accurately
+    const bigUserTranscript = path.join(repo, ".trellis/.runtime/big-user.jsonl");
+    fs.writeFileSync(
+      bigUserTranscript,
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "长日志".repeat(3000) }) +
+        "\n",
       "utf8",
     );
-    const turn2Payload = { ...basePayload, lastUserInput: "ok" };
-
-    // First call of turn 2 injects ONCE, second call deduplicates
-    const turn2Inject = handlePreInvocation(repo, turn2Payload);
-    assert.match(turn2Inject.injectSteps?.[0]?.systemMessage?.systemMessage || "", /status=planning/);
-    assert.deepEqual(handlePreInvocation(repo, turn2Payload), {});
-
-    // Now `tlx task start` IS allowed!
-    const allowStart = handlePreToolUse(repo, {
-      ...turn2Payload,
-      toolCall: { name: "run_command", args: { CommandLine: "tlx task start audit-1" } },
-    });
-    assert.equal(allowStart.decision, "allow");
-
-    // After status flips to building, next call within turn 2 injects the new status ONCE then deduplicates
-    startTask(repo, "audit-1", { sessionId: "main-loop" });
-    const buildInject = handlePreInvocation(repo, turn2Payload);
-    assert.match(buildInject.injectSteps?.[0]?.systemMessage?.systemMessage || "", /status=building/);
-    assert.deepEqual(handlePreInvocation(repo, turn2Payload), {});
-
-    // Established main session must NOT accidentally claim another session's spawn window
-    handlePreToolUse(repo, {
-      conversationId: "other-main",
+    const bigUserInv = handlePreInvocation(repo, {
+      conversationId: "big-user-conv",
       cwd: repo,
-      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Prompt: "check" } },
+      transcriptPath: bigUserTranscript,
     });
-    const stillMain = handlePreToolUse(repo, {
-      ...turn2Payload,
-      toolCall: { name: "run_command", args: { CommandLine: "tlx task current" } },
+    assert.match(bigUserInv.injectSteps?.[0]?.systemMessage?.systemMessage || "", /Active task\(s\)/);
+
+    const bigChildTranscript = path.join(repo, ".trellis/.runtime/big-child.jsonl");
+    fs.writeFileSync(
+      bigChildTranscript,
+      JSON.stringify({
+        step_index: 0,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] Worker brief: " + "b".repeat(6000),
+      }) + "\n",
+      "utf8",
+    );
+    const bigChildInv = handlePreInvocation(repo, {
+      conversationId: "big-child-conv",
+      cwd: repo,
+      transcriptPath: bigChildTranscript,
     });
-    assert.match(String(stillMain.overwrite?.CommandLine || ""), /TLX_SESSION_ID='main-loop'/);
+    assert.deepEqual(bigChildInv, {});
+
+    // POSIX rewrite uses `export ...;` so compound commands (`cd && tlx`) receive TLX_SESSION_ID
+    assert.equal(
+      rewriteSessionCommand("cd repo && tlx task create foo", "s1", "linux"),
+      "export TLX_SESSION_ID='s1'; cd repo && tlx task create foo",
+    );
+    assert.equal(
+      rewriteSessionCommand("tlx task create foo", "s1", "win32"),
+      "$env:TLX_SESSION_ID='s1'; tlx task create foo",
+    );
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("3A: normal git worktree is NOT exempted, USER_INPUT self-heals child registry, define_subagent does not open spawn window, multi-workspace resolves target file repo", () => {
+  const mainRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-wt-main-"));
+  const worktreeDir = path.join(os.tmpdir(), `tlx-wt-branch-${Date.now()}`);
+  const otherRepo = makeRepo();
+  try {
+    execFileSync("git", ["init"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: mainRepo, stdio: "ignore" });
+    initProject(mainRepo);
+    execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-b", "feat-wt", worktreeDir], { cwd: mainRepo, stdio: "ignore" });
+
+    // Verify worktree truly has a `.git` FILE (not dir)
+    assert.equal(fs.statSync(path.join(worktreeDir, ".git")).isFile(), true);
+
+    // Normal worktree main session MUST still enforce planning lock (not blindly exempted!)
+    createTask(worktreeDir, "wt-task", "Worktree Task", "wt-main");
+    const wtDeny = handlePreToolUse(worktreeDir, {
+      conversationId: "wt-main",
+      cwd: worktreeDir,
+      toolCall: { name: "edit_file", args: { Path: path.join(worktreeDir, "src/app.ts") } },
+    });
+    assert.equal(wtDeny.decision, "deny");
+
+    // define_subagent and manage_subagents must NOT open spawn_window
+    handlePreToolUse(worktreeDir, {
+      conversationId: "wt-main",
+      cwd: worktreeDir,
+      toolCall: { name: "define_subagent", args: { Name: "helper" } },
+    });
+    handlePreToolUse(worktreeDir, {
+      conversationId: "wt-main",
+      cwd: worktreeDir,
+      toolCall: { name: "manage_subagents", args: { Action: "list" } },
+    });
+    const newMainHint = handlePreInvocation(worktreeDir, {
+      conversationId: "brand-new-main",
+      cwd: worktreeDir,
+      lastUserInput: "hello",
+    });
+    assert.match(newMainHint.injectSteps?.[0]?.systemMessage?.systemMessage || "", /wt-task/);
+
+    // Swarm worker with SWARM_DIR= IS still exempted even in worktree
+    const swarmExempt = handlePreInvocation(worktreeDir, {
+      conversationId: "swarm-w1",
+      cwd: worktreeDir,
+      lastUserInput: "SWARM_DIR=/tmp/s1 do work",
+    });
+    assert.deepEqual(swarmExempt, {});
+
+    // Transcript USER_INPUT first line self-heals a mistakenly recorded child session
+    const userTranscript = path.join(worktreeDir, ".trellis/.runtime/user-root.jsonl");
+    fs.writeFileSync(
+      userTranscript,
+      JSON.stringify({ step_index: 0, source: "USER", type: "USER_INPUT", content: "hi" }) + "\n",
+      "utf8",
+    );
+    // Simulate mistake: invoke_subagent opens spawn window and `healed-main` had been claimed
+    handlePreToolUse(worktreeDir, {
+      conversationId: "wt-main",
+      cwd: worktreeDir,
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Prompt: "x" } },
+    });
+    assert.deepEqual(handlePreInvocation(worktreeDir, { conversationId: "healed-main", cwd: worktreeDir }), {});
+    // Now `healed-main` passes its USER_INPUT transcript -> self-heals back to main session!
+    const healedInv = handlePreInvocation(worktreeDir, {
+      conversationId: "healed-main",
+      cwd: worktreeDir,
+      transcriptPath: userTranscript,
+    });
+    assert.match(healedInv.injectSteps?.[0]?.systemMessage?.systemMessage || "", /wt-task/);
+
+    // Multi-workspace: workspacePaths[0] is `otherRepo`, editing file inside `worktreeDir` MUST resolve to `worktreeDir`!
+    const resolvedRoot = resolveHookRepoRoot({
+      workspacePaths: [otherRepo, worktreeDir],
+      cwd: otherRepo,
+      toolCall: { name: "edit_file", args: { Path: path.join(worktreeDir, "src/app.ts") } },
+    });
+    assert.equal(path.resolve(resolvedRoot || ""), path.resolve(worktreeDir));
+
+    // Clean start after switching to building
+    fs.writeFileSync(
+      path.join(worktreeDir, ".trellis/tasks", fs.readdirSync(path.join(worktreeDir, ".trellis/tasks"))[0], "plan.md"),
+      "# Plan\nDone.\n",
+      "utf8",
+    );
+    startTask(worktreeDir, "wt-task", { sessionId: "wt-main" });
+    const wtAllow = handlePreToolUse(worktreeDir, {
+      conversationId: "wt-main",
+      cwd: worktreeDir,
+      toolCall: { name: "edit_file", args: { Path: path.join(worktreeDir, "src/app.ts") } },
+    });
+    assert.equal(wtAllow.decision, "allow");
+  } finally {
+    try {
+      execFileSync("git", ["worktree", "remove", "--force", worktreeDir], { cwd: mainRepo, stdio: "ignore" });
+    } catch {
+      // ignore
+    }
+    fs.rmSync(worktreeDir, { recursive: true, force: true });
+    fs.rmSync(mainRepo, { recursive: true, force: true });
+    fs.rmSync(otherRepo, { recursive: true, force: true });
+  }
+});
+
+test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagation, fingerprint dedup, and guards", () => {
+  const repo = makeRepo();
+  const outsideFile = path.join(os.tmpdir(), `tlx-outside-${Date.now()}.md`);
+  try {
+    execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo, stdio: "ignore" });
+
+    // Create a covered source file, a test file, and a scoped Spec, then ack & commit baseline
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const v = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, "test/auth.test.ts"),
+      "assert.equal(1, 1);\nassert.equal(2, 2);\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/auth.md"),
+      "---\ncovers:\n  - src/auth.ts\n---\n# Auth Spec\n",
+      "utf8",
+    );
+    ackSpec(repo, ".trellis/spec/auth.md");
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "baseline"], { cwd: repo, stdio: "ignore" });
+
+    // Mutate src/auth.ts on disk BEFORE any read-only session runs (dirty repo scenario)
+    fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const v = 2;\n", "utf8");
+
+    // 1. Untouched Q&A session in a dirty repo MUST return {} immediately (never nag pure Q&A!)
+    const qaStop = handleStop(repo, {
+      conversationId: "qa-only",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    assert.deepEqual(qaStop, {});
+
+    // 2. Editing only .trellis/** or outside-repo artifact does NOT mark session touched
+    handlePreToolUse(repo, {
+      conversationId: "docs-only",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: path.join(repo, ".trellis/spec/auth.md") } },
+    });
+    handlePreToolUse(repo, {
+      conversationId: "docs-only",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: outsideFile } },
+    });
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "docs-only",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      {},
+    );
+
+    // 3. Guard checks even for a touched session: continuationActive / fullyIdle=false / ERROR / planning
+    handlePreToolUse(repo, {
+      conversationId: "main-edit",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+    });
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "main-edit",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: true,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "main-edit",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: false,
+        continuationActive: false,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "main-edit",
+        cwd: repo,
+        terminationReason: "ERROR",
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      {},
+    );
+
+    // 4. First Stop on touched session catches stale Spec -> decision: "continue"
+    const stop1 = handleStop(repo, {
+      conversationId: "main-edit",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    assert.equal(stop1.decision, "continue");
+    assert.match(stop1.reason || "", /\.trellis\/spec\/auth\.md/);
+
+    // 5. Same fingerprint on next user turn (continuationActive reset to false) MUST deduplicate -> {}
+    const stop2 = handleStop(repo, {
+      conversationId: "main-edit",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    assert.deepEqual(stop2, {});
+
+    // 6. New risky test assertion deletion changes fingerprint -> fires once with diff-tests warning
+    fs.writeFileSync(path.join(repo, "test/auth.test.ts"), "assert.equal(1, 1);\n", "utf8");
+    const stop3 = handleStop(repo, {
+      conversationId: "main-edit",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    assert.equal(stop3.decision, "continue");
+    assert.match(stop3.reason || "", /test\/auth\.test\.ts/);
+    assert.match(stop3.reason || "", /tlx diff-tests/);
+
+    // 7. Swarm worker edits code -> worker's own Stop returns {}, parent Coordinator gets propagated touch!
+    handlePreToolUse(repo, {
+      conversationId: "swarm-coord",
+      cwd: repo,
+      toolCall: { name: "swarm", args: { action: "add", name: "worker-1", workspace: "inherit" } },
+    });
+    // Worker initializes (claims spawn window with parentId="swarm-coord") and edits src/auth.ts
+    assert.deepEqual(
+      handlePreInvocation(repo, {
+        conversationId: "swarm-worker-1",
+        cwd: repo,
+        lastUserInput: "SWARM_DIR=/tmp/s1 implement auth",
+      }),
+      {},
+    );
+    handlePreToolUse(repo, {
+      conversationId: "swarm-worker-1",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+    });
+    // Worker itself is exempted from Stop gate
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "swarm-worker-1",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      {},
+    );
+    // Coordinator DID NOT directly call edit_file, yet Stop gate catches stale Spec via propagated touch!
+    const coordStop = JSON.parse(
+      runAgyHook(
+        "stop",
+        JSON.stringify({
+          conversationId: "swarm-coord",
+          cwd: repo,
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: true,
+          continuationActive: false,
+        }),
+      ),
+    ) as { decision?: string; reason?: string };
+    assert.equal(coordStop.decision, "continue");
+    assert.match(coordStop.reason || "", /\.trellis\/spec\/auth\.md/);
+
+    // 8. Planning phase exemption: if coordinator is in planning task, Stop returns {}
+    createTask(repo, "plan-only", "Plan Only", "plan-sess");
+    // Simulate touch before creating task (or via git merge)
+    handlePreToolUse(repo, {
+      conversationId: "plan-sess",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "git merge feat" } },
+    });
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "plan-sess",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      {},
+    );
+
+    // 9. After acking spec and restoring test file, Stop cleanly returns {}
+    ackSpec(repo, ".trellis/spec/auth.md");
+    fs.writeFileSync(
+      path.join(repo, "test/auth.test.ts"),
+      "assert.equal(1, 1);\nassert.equal(2, 2);\n",
+      "utf8",
+    );
+    assert.deepEqual(
+      handleStop(repo, {
+        conversationId: "swarm-coord",
+        cwd: repo,
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      }),
+      {},
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outsideFile, { force: true });
   }
 });

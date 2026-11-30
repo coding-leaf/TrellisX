@@ -14,7 +14,9 @@ import { syncSkills } from "./skill-sync.js";
 export interface InitResult {
   created: string[];
   skipped: string[];
+  warnings: string[];
   syncedSkills: string[];
+  skippedManualSkills: string[];
 }
 
 function writeIfMissingOrForce(
@@ -39,6 +41,7 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
   const force = Boolean(options.force);
   const created: string[] = [];
   const skipped: string[] = [];
+  const warnings: string[] = [];
 
   writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, force, created, skipped);
   writeIfMissingOrForce(
@@ -72,13 +75,23 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
     );
   }
 
-  // Merge `.agent/hooks.json` without clobbering unrelated user hooks
+  // Merge `.agent/hooks.json` without clobbering unrelated user hooks; warn explicitly on malformed JSON
   const hooksRel = ".agent/hooks.json";
   const hooksAbs = path.join(repoRoot, hooksRel);
   const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as Record<string, unknown>;
   if (fs.existsSync(hooksAbs)) {
     const existing = readJson<Record<string, unknown>>(hooksAbs);
-    if (existing && (!existing.trellisx || force)) {
+    if (!existing) {
+      if (force) {
+        fs.writeFileSync(hooksAbs, TEMPLATE_AGY_HOOKS_JSON, "utf8");
+        created.push(hooksRel);
+      } else {
+        warnings.push(
+          `${hooksRel} exists but is not valid JSON — skipped merging \`trellisx\` hook. Fix JSON syntax or rerun with --force.`,
+        );
+        skipped.push(hooksRel);
+      }
+    } else if (!existing.trellisx || force) {
       const merged = { ...existing, trellisx: tlxHookObj.trellisx };
       fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
       created.push(hooksRel);
@@ -92,5 +105,17 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
   }
 
   const sync = syncSkills(repoRoot);
-  return { created, skipped, syncedSkills: sync.syncedSkills };
+  if (sync.skippedManual.length > 0) {
+    warnings.push(
+      `Preserved manually installed skill(s) without .tlx-managed marker: ${sync.skippedManual.join(", ")}`,
+    );
+  }
+
+  return {
+    created,
+    skipped,
+    warnings,
+    syncedSkills: sync.syncedSkills,
+    skippedManualSkills: sync.skippedManual,
+  };
 }

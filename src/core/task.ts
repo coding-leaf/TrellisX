@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { getHeadCommit, isGitRepo } from "./git.js";
 import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
 import { renderPlanTemplate } from "../templates/content.js";
 
@@ -11,6 +12,7 @@ export interface TaskRecord {
   title: string;
   status: TaskStatus;
   createdAt: string;
+  baseCommit?: string | null;
   startedAt?: string;
   archivedAt?: string;
 }
@@ -24,6 +26,7 @@ export interface SessionState {
   lastTurnFingerprint: string | null;
   lastInjectedTurn: number | null;
   lastInjectedStatusSig: string | null;
+  unboundHintShown: boolean;
   updatedAt: string;
 }
 
@@ -58,6 +61,7 @@ export function readSessionState(repoRoot: string, sessionId: string): SessionSt
       lastInjectedTurn: typeof existing.lastInjectedTurn === "number" ? existing.lastInjectedTurn : null,
       lastInjectedStatusSig:
         typeof existing.lastInjectedStatusSig === "string" ? existing.lastInjectedStatusSig : null,
+      unboundHintShown: Boolean(existing.unboundHintShown),
       updatedAt: typeof existing.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
     };
   }
@@ -70,6 +74,7 @@ export function readSessionState(repoRoot: string, sessionId: string): SessionSt
     lastTurnFingerprint: null,
     lastInjectedTurn: null,
     lastInjectedStatusSig: null,
+    unboundHintShown: false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -95,7 +100,7 @@ export function listActiveTasks(repoRoot: string): Array<{ relDir: string; absDi
     if (!entry.isDirectory() || entry.name === "archive" || entry.name.startsWith(".")) continue;
     const absDir = path.join(root, entry.name);
     const rec = readJson<TaskRecord>(path.join(absDir, "task.json"));
-    if (rec && rec.slug && rec.status) {
+    if (rec && rec.slug && rec.status && rec.status !== "archived") {
       out.push({
         relDir: toPosix(path.join(DIR_TRELLIS, "tasks", entry.name)),
         absDir,
@@ -156,12 +161,14 @@ export function createTask(
 
   fs.mkdirSync(absDir, { recursive: true });
   const finalTitle = (title && title.trim()) || slug;
+  const baseCommit = isGitRepo(repoRoot) ? getHeadCommit(repoRoot) : null;
   const record: TaskRecord = {
     slug,
     dirName,
     title: finalTitle,
     status: "planning",
     createdAt: new Date().toISOString(),
+    baseCommit,
   };
 
   writeJsonAtomic(path.join(absDir, "task.json"), record);
@@ -172,9 +179,40 @@ export function createTask(
   sess.taskDir = relDir;
   sess.slug = slug;
   sess.planWrittenTurn = sess.turnSeq;
+  sess.lastInjectedStatusSig = null;
   writeSessionState(repoRoot, sess);
 
   return { relDir, absDir, record };
+}
+
+/**
+ * Binds an existing active task to the current session for Handoff continuation.
+ * Deliberately does NOT alter task.json (preserves status & startedAt) and clears
+ * planWrittenTurn so a fresh session approving & running `tlx task start` is not
+ * blocked by a stale same-turn guard.
+ */
+export function useTask(
+  repoRoot: string,
+  slugOrDir: string,
+  sessionId?: string,
+): { relDir: string; absDir: string; record: TaskRecord } {
+  const found = resolveActiveTask(repoRoot, slugOrDir);
+  if (!found) {
+    throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`tlx task list\` to inspect.`);
+  }
+
+  const sid = resolveSessionId(sessionId);
+  const sess = readSessionState(repoRoot, sid);
+  const switchingTask = toPosix(sess.taskDir || "") !== found.relDir;
+  sess.taskDir = found.relDir;
+  sess.slug = found.record.slug;
+  if (switchingTask) {
+    sess.planWrittenTurn = null;
+  }
+  sess.lastInjectedStatusSig = null;
+  writeSessionState(repoRoot, sess);
+
+  return found;
 }
 
 export function isPlanPlaceholderUntouched(taskAbsDir: string): boolean {
@@ -187,34 +225,47 @@ export function isPlanPlaceholderUntouched(taskAbsDir: string): boolean {
 export function startTask(
   repoRoot: string,
   slugOrDir?: string,
-  options: { sessionId?: string; force?: boolean } = {},
+  options: { sessionId?: string } = {},
 ): { relDir: string; absDir: string; record: TaskRecord } {
   const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId);
   if (!found) {
     throw new Error(
       slugOrDir
         ? `Task "${slugOrDir}" not found under .trellis/tasks/.`
-        : "No active task in this session. Pass a slug or run `tlx task create <slug>` first.",
+        : "No active task in this session. Pass a slug or run `tlx task create <slug>` / `tlx task use <slug>` first.",
     );
   }
 
-  if (!options.force && isPlanPlaceholderUntouched(found.absDir)) {
+  if (isPlanPlaceholderUntouched(found.absDir)) {
     throw new Error(
       `Cannot start "${found.record.slug}": ${found.relDir}/plan.md still contains the untouched template placeholder (${PLAN_PLACEHOLDER_MARKER}). Fill in plan.md, present it to the user, and remove the placeholder first.`,
     );
   }
 
   found.record.status = "building";
-  found.record.startedAt = new Date().toISOString();
+  if (!found.record.startedAt) {
+    found.record.startedAt = new Date().toISOString();
+  }
   writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
 
   const sid = resolveSessionId(options.sessionId);
   const sess = readSessionState(repoRoot, sid);
   sess.taskDir = found.relDir;
   sess.slug = found.record.slug;
+  sess.lastInjectedStatusSig = null;
   writeSessionState(repoRoot, sess);
 
   return found;
+}
+
+function resolveArchiveDest(archiveRoot: string, baseDirName: string): { destName: string; destAbs: string } {
+  let candidate = baseDirName;
+  let suffix = 2;
+  while (fs.existsSync(path.join(archiveRoot, candidate))) {
+    candidate = `${baseDirName}-${suffix}`;
+    suffix += 1;
+  }
+  return { destName: candidate, destAbs: path.join(archiveRoot, candidate) };
 }
 
 export function archiveTask(
@@ -234,23 +285,19 @@ export function archiveTask(
   const archiveRoot = path.join(tasksRootDir(repoRoot), "archive");
   fs.mkdirSync(archiveRoot, { recursive: true });
 
-  const destAbs = path.join(archiveRoot, found.record.dirName);
-  if (fs.existsSync(destAbs)) {
-    throw new Error(`Archive destination already exists: ${toPosix(path.relative(repoRoot, destAbs))}`);
-  }
+  const { destName, destAbs } = resolveArchiveDest(archiveRoot, found.record.dirName);
+
+  // Move directory FIRST so an EPERM/EBUSY lock on Windows never leaves an active task corrupted as status=archived
+  fs.renameSync(found.absDir, destAbs);
 
   found.record.status = "archived";
   found.record.archivedAt = new Date().toISOString();
-  writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
-
-  fs.renameSync(found.absDir, destAbs);
+  writeJsonAtomic(path.join(destAbs, "task.json"), found.record);
 
   // Append 1-line index entry (zero AI token cost, easy team/history lookup)
   const indexAbs = path.join(archiveRoot, "index.md");
   const hasDelivery = fs.existsSync(path.join(destAbs, "delivery.md"));
-  const docLink = hasDelivery
-    ? `[delivery.md](${found.record.dirName}/delivery.md)`
-    : `[plan.md](${found.record.dirName}/plan.md)`;
+  const docLink = hasDelivery ? `[delivery.md](${destName}/delivery.md)` : `[plan.md](${destName}/plan.md)`;
   const safeTitle = found.record.title.replace(/\|/g, "\\|");
   const dateStr = formatDatePrefix();
   const row = `| ${dateStr} | ${found.record.slug} | ${safeTitle} | ${docLink} |\n`;
@@ -274,6 +321,7 @@ export function archiveTask(
         sess.taskDir = null;
         sess.slug = null;
         sess.planWrittenTurn = null;
+        sess.lastInjectedStatusSig = null;
         writeSessionState(repoRoot, sess);
       }
     }

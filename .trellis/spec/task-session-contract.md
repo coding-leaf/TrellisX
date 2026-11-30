@@ -1,0 +1,18 @@
+---
+covers:
+  - src/core/task.ts
+---
+# Task & Session 状态契约
+
+## 持久化状态机（仅 3 态）
+- `task.json.status` 仅允许：`planning` | `building` | `archived`。
+- `createTask()` 记录 `baseCommit`（当前 Git `HEAD`），供多 Commit 任务的 `tlx spec match` / `tlx diff-tests` 作为默认基线。
+
+## 会话指针与 Handoff（`.trellis/.runtime/sessions/<sessionId>.json`）
+- 活跃任务按 `sessionId` 隔离；字段含 `taskDir`、`slug`、`turnSeq`、`planWrittenTurn`、`lastTurnFingerprint`、`lastInjectedTurn`、`lastInjectedStatusSig`、`unboundHintShown`。
+- `useTask()` 仅绑定当前会话到已有活跃任务：**禁止**改写 `task.json`（保留原 `status` 与 `startedAt`）；仅在切换到不同任务（含未绑定会话首次绑定）时才将 `planWrittenTurn` 清为 `null`，同会话重复 `use` 同一任务必须保留原 `planWrittenTurn` 防绕过。
+- `startTask()` / `tlx task start` 不提供 `--force` 绕过占位符闸门。
+
+## 原子归档与同日防冲突
+- `archiveTask()` 必须**先 `renameSync` 移动目录**，成功后再将目标 `task.json.status` 置为 `archived`（防 Windows 占锁留下“活跃目录 + archived 状态”半死态）。
+- 目标归档目录已存在时自动追加 `-2`、`-3` 后缀，并向 `.trellis/tasks/archive/index.md` 追加 1 行摘要。

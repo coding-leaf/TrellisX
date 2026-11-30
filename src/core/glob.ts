@@ -1,10 +1,67 @@
 import { toPosix } from "./paths.js";
 
+const MAX_BRACE_EXPANSIONS = 64;
+
 function escapeRegexChar(ch: string): string {
   return ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 }
 
-export function globToRegex(rawPattern: string): RegExp {
+// Expands brace groups like `src/**/*.{ts,tsx}` into concrete glob patterns.
+export function expandBraces(pattern: string): string[] {
+  const norm = toPosix(pattern.trim());
+  if (!norm) return [];
+
+  const queue: string[] = [norm];
+  const expanded: string[] = [];
+
+  while (queue.length > 0 && expanded.length < MAX_BRACE_EXPANSIONS) {
+    const cur = queue.shift()!;
+    let depth = 0;
+    let openIdx = -1;
+    let closeIdx = -1;
+    const commas: number[] = [];
+
+    for (let i = 0; i < cur.length; i += 1) {
+      const ch = cur[i];
+      if (ch === "{") {
+        if (depth === 0) openIdx = i;
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0 && openIdx !== -1) {
+          closeIdx = i;
+          break;
+        }
+      } else if (ch === "," && depth === 1) {
+        commas.push(i);
+      }
+    }
+
+    if (openIdx === -1 || closeIdx === -1 || commas.length === 0) {
+      expanded.push(cur);
+      continue;
+    }
+
+    const prefix = cur.slice(0, openIdx);
+    const suffix = cur.slice(closeIdx + 1);
+    const parts: string[] = [];
+    let start = openIdx + 1;
+    for (const cIdx of commas) {
+      parts.push(cur.slice(start, cIdx));
+      start = cIdx + 1;
+    }
+    parts.push(cur.slice(start, closeIdx));
+
+    for (const part of parts) {
+      if (queue.length + expanded.length >= MAX_BRACE_EXPANSIONS) break;
+      queue.push(`${prefix}${part}${suffix}`);
+    }
+  }
+
+  return expanded.length > 0 ? expanded : [norm];
+}
+
+function compileSingleGlob(rawPattern: string): RegExp {
   let pattern = toPosix(rawPattern.trim());
   if (pattern.endsWith("/")) {
     pattern += "**";
@@ -16,7 +73,6 @@ export function globToRegex(rawPattern: string): RegExp {
     const ch = pattern[i];
     if (ch === "*") {
       if (pattern[i + 1] === "*") {
-        // Handle **/ or /** or standalone **
         if (pattern[i + 2] === "/") {
           out += "(?:.*/)?";
           i += 3;
@@ -42,57 +98,120 @@ export function globToRegex(rawPattern: string): RegExp {
         if (body.startsWith("!")) {
           body = "^" + body.slice(1);
         }
-        out += `[${body}]`;
-        i = closeIdx + 1;
-        continue;
+        // Validate character class safely before embedding
+        try {
+          new RegExp(`[${body}]`);
+          out += `[${body}]`;
+          i = closeIdx + 1;
+          continue;
+        } catch {
+          // Malformed character class -> treat `[` as literal
+        }
       }
     }
     out += escapeRegexChar(ch);
     i += 1;
   }
   out += "$";
-  return new RegExp(out);
+  try {
+    return new RegExp(out);
+  } catch {
+    return new RegExp(`^${pattern.split("").map(escapeRegexChar).join("")}$`);
+  }
+}
+
+export function globToRegex(rawPattern: string): RegExp {
+  return compileSingleGlob(rawPattern);
 }
 
 export function matchesGlob(filePath: string, pattern: string): boolean {
   const normFile = toPosix(filePath.trim()).replace(/\/+$/, "");
-  const normPat = toPosix(pattern.trim());
-  if (!normFile || !normPat) return false;
-  return globToRegex(normPat).test(normFile);
+  if (!normFile || !pattern.trim()) return false;
+  return expandBraces(pattern).some((exp) => compileSingleGlob(exp).test(normFile));
 }
 
 export function matchesAnyGlob(filePath: string, patterns: string[]): boolean {
   return patterns.some((pat) => matchesGlob(filePath, pat));
 }
 
-function staticPrefix(pattern: string): string {
-  const norm = toPosix(pattern.trim());
-  const wildcardIdx = norm.search(/[*?[]/);
-  if (wildcardIdx === -1) return norm;
-  const before = norm.slice(0, wildcardIdx);
-  const slashIdx = before.lastIndexOf("/");
-  return slashIdx === -1 ? "" : before.slice(0, slashIdx);
+function segmentMatches(seg: string, patSeg: string): boolean {
+  return compileSingleGlob(patSeg).test(seg);
+}
+
+function singlePatternIntersectsDir(expandedPat: string, cleanDir: string): boolean {
+  const normPat = expandedPat.endsWith("/") ? `${expandedPat}**` : expandedPat;
+  const patSegs = normPat.split("/").filter(Boolean);
+  const dirSegs = cleanDir.split("/").filter(Boolean);
+  if (patSegs.length === 0 || dirSegs.length === 0) return false;
+
+  const memo = new Map<string, boolean>();
+  function dp(pi: number, di: number): boolean {
+    if (di === dirSegs.length) {
+      // Consumed entire directory prefix; pattern intersects iff remaining segment(s) can match inside it.
+      return pi < patSegs.length;
+    }
+    if (pi === patSegs.length) {
+      return false;
+    }
+    const key = `${pi}:${di}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    let res = false;
+    const pSeg = patSegs[pi];
+    if (pSeg === "**") {
+      // `**` matches zero segments OR consumes current dir segment and stays on `**`
+      res = dp(pi + 1, di) || dp(pi, di + 1);
+    } else if (segmentMatches(dirSegs[di], pSeg)) {
+      res = dp(pi + 1, di + 1);
+    }
+    memo.set(key, res);
+    return res;
+  }
+
+  return dp(0, 0);
 }
 
 /**
- * Checks whether a glob pattern matches a file OR intersects a directory path
- * (useful in Plan phase when running `tlx spec match src/middleware/`).
+ * Checks whether a glob pattern matches a file OR can match any file inside a directory target.
  */
 export function patternIntersectsTarget(pattern: string, targetPath: string, isDirHint: boolean): boolean {
   const normTarget = toPosix(targetPath.trim());
-  if (!normTarget) return false;
+  if (!normTarget || !pattern.trim()) return false;
 
   const isDir = isDirHint || normTarget.endsWith("/");
   const cleanTarget = normTarget.replace(/\/+$/, "");
+  if (!cleanTarget) return false;
 
-  if (matchesGlob(cleanTarget, pattern)) return true;
-  if (!isDir) return false;
-
-  // Directory target: match if pattern covers files inside it, OR pattern's static root lives inside it.
-  if (matchesGlob(`${cleanTarget}/__probe__`, pattern)) return true;
-  const prefix = staticPrefix(pattern);
-  if (prefix && (prefix === cleanTarget || prefix.startsWith(`${cleanTarget}/`))) {
-    return true;
+  for (const exp of expandBraces(pattern)) {
+    if (isDir) {
+      if (singlePatternIntersectsDir(exp, cleanTarget)) return true;
+    } else if (compileSingleGlob(exp).test(cleanTarget)) {
+      return true;
+    }
   }
   return false;
+}
+
+// Returns true if an entire directory target is completely excluded by an ignore pattern
+// (e.g. target `src/api/internal/` vs ignore `src/api/internal/**`), while NOT falsely
+// excluding `src/api/` when ignore is only `**/*.test.ts`.
+export function isTargetIgnored(targetPath: string, isDirHint: boolean, ignorePatterns: string[]): boolean {
+  if (ignorePatterns.length === 0) return false;
+  const normTarget = toPosix(targetPath.trim());
+  const isDir = isDirHint || normTarget.endsWith("/");
+  const cleanTarget = normTarget.replace(/\/+$/, "");
+  if (!cleanTarget) return false;
+
+  if (!isDir) {
+    return matchesAnyGlob(cleanTarget, ignorePatterns);
+  }
+
+  return ignorePatterns.some((pat) => {
+    if (matchesGlob(cleanTarget, pat)) return true;
+    return (
+      matchesGlob(`${cleanTarget}/__probe_file__`, pat) &&
+      matchesGlob(`${cleanTarget}/__probe_sub__/__probe_file__`, pat)
+    );
+  });
 }

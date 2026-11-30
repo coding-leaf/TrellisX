@@ -1,3 +1,5 @@
+export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|command|bash|swarm|subagent).*";
+
 export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
 > 一句话说明项目定位与核心技术栈。
@@ -7,6 +9,7 @@ export const TEMPLATE_AGENTS_MD = `# <项目名称>
 - 构建：\`<例如 pnpm build / mvn compile>\`
 - 测试：\`<例如 pnpm test>\`
 - 检查：\`<例如 pnpm lint>\`
+- Spec 与测试审计：\`tlx spec check && tlx diff-tests\`
 
 ## 本项目真实暗坑（看代码推不出来的硬规则）
 
@@ -15,6 +18,7 @@ export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
 ## 协同约定
 
+- 改动代码或派发子代理/Swarm 前，先运行 \`tlx spec match <拟改动路径...>\` 获取关联 Spec，并将命中的最小路径直接提供给执行者。
 - 贴合周边代码的风格、命名与注释密度，不顺手重构无关文件。
 - 未经明确确认，不执行 \`git push\`、发版或修改线上资源。
 - 涉及多文件修改、复杂排错或有方案取舍的任务，遵循 \`.trellis/workflow.md\`。
@@ -43,19 +47,20 @@ planning ──(用户下轮明确确认 + tlx task start)──▶ building (�
 ### 2. Build & Verify（\`status: building\`，实现与独立验收循环）
 - 按 \`plan.md\` 实施；若实现偏离原计划，同步更新 \`plan.md\`。
 - **修 Bug 规范**：先写复现失败测试并确认复现，再修业务代码；**不要削弱或删除已有测试断言来凑绿灯**（验收期由 \`tlx diff-tests\` 确定性审计）。
-- 阶段切换或对话变长时，更新 \`plan.md\` 底部 **Handoff 快照**，直接开新会话接力，避免中途压缩失真。
+- 阶段切换或对话变长时，更新 \`plan.md\` 底部 **Handoff 快照**，开新会话后运行 \`tlx task use <slug>\` 绑定接力，避免中途压缩失真。
 - 实现完成后调用 \`tlx-verify\`（优先独立只读子代理/全新上下文，**只读不改代码**）产出 \`delivery.md\`。
 - **回流与熔断**：若 \`delivery.md\` 存在 **Blocker**，回到实现修复后重验；**连续 2~3 轮未通过或出现设计分歧时，立即停止并上报人类决策**。
 
 ### 3. Wrap（知识保鲜 + 归档）
 - 按需触发知识保鲜：
-  - \`tlx spec check\` 发现标脏 Spec → 调用 \`tlx-sync-spec\`；
+  - \`tlx spec check\` 发现标脏 Spec → 调用 \`tlx-sync-spec\`（支持提交前直接 \`tlx spec ack\`，连同业务代码一笔提交）；
   - 同类错误出现第二次或沉淀出复用套路 → 调用 \`tlx-distill\`。
 - 用户确认交付单并提交业务代码后，执行 \`tlx task archive <slug>\`（自动向 \`.trellis/tasks/archive/index.md\` 追加 1 行检索索引，不写长日记）。
 
 ## 运行期状态注入与隔离
-- **无活跃任务**：0 注入。
-- **存在活跃任务（仅主会话）**：Hook 按 \`sessionId\` 注入 **1~2 行极简状态行**；子代理/Swarm 不注入主会话状态，也不受其他并发窗口的 \`planning\` 锁误伤。
+- **无活跃任务**：0 注入（只护已建任务，不拦未建任务的自由改动）。
+- **存在活跃任务（仅主会话）**：已绑定会话按 \`sessionId\` 注入 **1~2 行极简状态行**；未绑定新会话每会话仅轻提示 1 行活跃任务清单（不加锁），按需 \`tlx task use <slug>\` 接力；子代理/Swarm 免受主会话状态与 \`planning\` 锁误伤。
+- **收尾兜底（\`Stop\` Hook，O(1) 快路径）**：仅当本会话（或其派发的子代理/Swarm）实际修改过非 \`.trellis/\` 仓库代码、非 \`planning\` 阶段且正常空闲结束时，检查标脏 Spec 与已有测试断言削弱；按 \`(sessionId, fingerprint)\` 去重每状态最多提醒 1 次，纯问答/只读审计 0 成本直接放行。
 `;
 
 export function renderPlanTemplate(title: string): string {
@@ -80,8 +85,8 @@ flowchart LR
 | <核心场景> | <旧行为> | <新行为> |
 | <关键边界> | <旧行为> | <新行为> |
 
-### 3. 不动区、风险与取舍
-- **不动区**：<明确不会触碰的模块或既有行为>
+### 3. 不动区与能力边界、风险与取舍
+- **不动区与能力边界**：<明确不会触碰的模块/既有行为，以及刻意不管的边界>
 - **取舍/风险**：<潜在破坏点、被否决的备选方案及原因；无则写“无”>
 
 ### 4. 验收证据（Proof）
@@ -104,7 +109,7 @@ flowchart LR
 - **当前环节**：\`planning\`
 - **已确认决策**：<核心结论>
 - **关键文件**：<精确路径>
-- **下一步**：<新会话启动后的第一件事>
+- **下一步**：<新会话启动后的第一件事（如 \`tlx task use <slug>\`）>
 `;
 }
 
@@ -199,10 +204,10 @@ description: 当 tlx spec check 提示 Spec 标脏、存在未覆盖新模块，
 
 # Spec 手术刀增量同步
 
-1. **获取标脏清单**：运行 \`tlx spec check\` 获取疑似过期 Spec 及自基准 commit 起的 \`git diff\`（同时留意“未关联 Spec 的新模块”提示）。
-2. **过滤无效变动**：若改动仅为内部重构、注释、typo 或测试调整，**不改 Spec**，执行 \`tlx spec ack <spec>\` 更新确认基准即可。
+1. **获取标脏清单**：运行 \`tlx spec check\` 获取疑似过期 Spec 及变更文件清单（同时留意“未关联 Spec 的新模块”提示）。
+2. **过滤无效变动**：若改动仅为内部重构、注释、typo 或测试调整，**不改 Spec**，执行 \`tlx spec ack <spec>\` 更新内容指纹即可（可连同业务代码一笔提交）。
 3. **先删后补**：仅针对模块职责、对外契约、数据结构、命令或暗坑变化做最小增量修改——先删矛盾旧句，再补新事实，禁止复制源码或套用冗长模板；若 \`plan.md\` 中存在影响后续开发的关键取舍，顺手提议将 2~3 行结论记入对应 Spec 的 \`## 关键决策\`，并核对 \`covers:\` 锚点。
-4. **确认落盘**：只展示具体 diff，用户确认后写入并更新 ack 记录。
+4. **确认落盘**：只展示具体 diff，用户确认后写入并按需更新 ack 记录。
 `,
 };
 
@@ -230,7 +235,7 @@ export const TEMPLATE_AGY_HOOKS_JSON =
         ],
         PreToolUse: [
           {
-            matcher: ".*(edit|write|command|swarm|subagent).*",
+            matcher: AGY_PRE_TOOL_USE_MATCHER,
             hooks: [
               {
                 type: "command",
@@ -238,6 +243,13 @@ export const TEMPLATE_AGY_HOOKS_JSON =
                 timeout: 10,
               },
             ],
+          },
+        ],
+        Stop: [
+          {
+            type: "command",
+            command: "tlx hook stop",
+            timeout: 10,
           },
         ],
       },

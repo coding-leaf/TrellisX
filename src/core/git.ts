@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { toPosix } from "./paths.js";
 
 export interface GitResult {
@@ -9,7 +11,7 @@ export interface GitResult {
 
 export function runGit(cwd: string, args: string[]): GitResult {
   try {
-    const stdout = execFileSync("git", args, {
+    const stdout = execFileSync("git", ["-c", "core.quotePath=false", ...args], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -35,18 +37,15 @@ export function getHeadCommit(cwd: string): string | null {
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
 }
 
-export function commitExists(cwd: string, sha: string): boolean {
-  if (!sha || !/^[0-9a-fA-F]{7,40}$/.test(sha.trim())) return false;
-  return runGit(cwd, ["cat-file", "-e", `${sha.trim()}^{commit}`]).ok;
-}
-
-export function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
-  return runGit(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]).ok;
-}
-
-export function getMergeBase(cwd: string, a: string, b: string): string | null {
-  const res = runGit(cwd, ["merge-base", a, b]);
+export function resolveGitCommit(cwd: string, ref: string): string | null {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  const res = runGit(cwd, ["rev-parse", "--verify", "--quiet", `${trimmed}^{commit}`]);
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+}
+
+export function commitExists(cwd: string, ref: string): boolean {
+  return resolveGitCommit(cwd, ref) !== null;
 }
 
 export function getFileLastCommit(cwd: string, relPath: string): string | null {
@@ -59,6 +58,26 @@ function splitLines(raw: string): string[] {
     .split(/\r?\n/)
     .map((line) => toPosix(line.trim()))
     .filter(Boolean);
+}
+
+/**
+ * Lists all tracked + non-ignored untracked files that currently exist on disk (respects .gitignore).
+ */
+export function listTrackedAndUntrackedFiles(cwd: string): string[] {
+  const res = runGit(cwd, ["ls-files", "--cached", "--others", "--exclude-standard"]);
+  if (!res.ok) return [];
+  const seen = new Set<string>();
+  for (const rel of splitLines(res.stdout)) {
+    try {
+      const abs = path.join(cwd, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        seen.add(rel);
+      }
+    } catch {
+      // ignore missing/deleted cached entry
+    }
+  }
+  return Array.from(seen).sort();
 }
 
 export function getWorkingTreeChangedFiles(cwd: string): string[] {
@@ -89,10 +108,11 @@ export function getWorkingTreeChangedFiles(cwd: string): string[] {
 
 export function getChangedFilesSince(cwd: string, baseCommit: string | null): string[] {
   const files = new Set<string>(getWorkingTreeChangedFiles(cwd));
-  if (baseCommit && commitExists(cwd, baseCommit)) {
+  const resolvedBase = baseCommit ? resolveGitCommit(cwd, baseCommit) : null;
+  if (resolvedBase) {
     const head = getHeadCommit(cwd);
-    if (head && head !== baseCommit) {
-      const committed = runGit(cwd, ["diff", "--name-only", `${baseCommit}..HEAD`]);
+    if (head && head !== resolvedBase) {
+      const committed = runGit(cwd, ["diff", "--name-only", `${resolvedBase}..HEAD`]);
       if (committed.ok) {
         for (const f of splitLines(committed.stdout)) files.add(f);
       }
@@ -102,16 +122,21 @@ export function getChangedFilesSince(cwd: string, baseCommit: string | null): st
 }
 
 export function getUnifiedDiff(cwd: string, baseRef?: string): string {
+  const commonFlags = ["--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "-U0"];
   if (baseRef) {
-    const res = runGit(cwd, ["diff", "-U0", baseRef]);
+    const resolved = resolveGitCommit(cwd, baseRef);
+    if (!resolved) {
+      throw new Error(`Invalid git base ref "${baseRef}": not a valid commit in this repository.`);
+    }
+    const res = runGit(cwd, ["diff", ...commonFlags, resolved]);
     return res.ok ? res.stdout : "";
   }
   const head = getHeadCommit(cwd);
   if (head) {
-    const res = runGit(cwd, ["diff", "-U0", "HEAD"]);
+    const res = runGit(cwd, ["diff", ...commonFlags, "HEAD"]);
     return res.ok ? res.stdout : "";
   }
-  const staged = runGit(cwd, ["diff", "--cached", "-U0"]);
-  const unstaged = runGit(cwd, ["diff", "-U0"]);
+  const staged = runGit(cwd, ["diff", "--cached", ...commonFlags]);
+  const unstaged = runGit(cwd, ["diff", ...commonFlags]);
   return [staged.ok ? staged.stdout : "", unstaged.ok ? unstaged.stdout : ""].filter(Boolean).join("\n");
 }

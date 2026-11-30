@@ -1,16 +1,14 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  commitExists,
   getChangedFilesSince,
   getFileLastCommit,
-  getHeadCommit,
-  getMergeBase,
   getWorkingTreeChangedFiles,
-  isAncestor,
   isGitRepo,
+  listTrackedAndUntrackedFiles,
 } from "./git.js";
-import { matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
+import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
 import { DIR_TRELLIS, readJson, relPosix, toPosix, writeJsonAtomic } from "./paths.js";
 
 export interface SpecDoc {
@@ -20,8 +18,14 @@ export interface SpecDoc {
   ignore: string[];
 }
 
+export interface SpecAckEntry {
+  specHash: string;
+  files: Record<string, string>;
+}
+
 export interface SpecMatchResult {
   mode: "explicit" | "git-diff";
+  baseCommit?: string | null;
   targets: string[];
   matched: Array<{ spec: string; matchedBy: string[] }>;
   globalSpecs: string[];
@@ -29,6 +33,7 @@ export interface SpecMatchResult {
 
 export interface StaleSpecEntry {
   spec: string;
+  basis: "content-hash" | "git-fallback";
   baseCommit: string | null;
   note?: string;
   changedFiles: string[];
@@ -60,7 +65,29 @@ const IGNORED_UNMAPPED_PREFIXES = [
   "coverage/",
 ];
 
+const NON_GIT_WALK_SKIP = new Set([".git", "node_modules", "dist", "dist-test", "build", "out", "coverage"]);
+
 const IGNORED_ROOT_EXTS = new Set([".md", ".txt", ".json", ".yaml", ".yml", ".lock", ".gitignore"]);
+
+export function hashFileNormalized(absPath: string): string {
+  const buf = fs.readFileSync(absPath);
+  const probeLen = Math.min(buf.length, 8192);
+  let isBinary = false;
+  for (let i = 0; i < probeLen; i += 1) {
+    if (buf[i] === 0) {
+      isBinary = true;
+      break;
+    }
+  }
+  const hasher = crypto.createHash("sha256");
+  if (isBinary) {
+    hasher.update(buf);
+  } else {
+    const normalized = buf.toString("utf8").replace(/\r\n/g, "\n");
+    hasher.update(normalized, "utf8");
+  }
+  return hasher.digest("hex").slice(0, 32);
+}
 
 export function parseSpecFrontmatter(content: string): { covers: string[]; ignore: string[] } {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
@@ -131,6 +158,52 @@ function walkMarkdownFiles(dir: string): string[] {
   return results.sort();
 }
 
+function walkRepoFilesFallback(repoRoot: string): string[] {
+  const out: string[] = [];
+  function visit(dir: string): void {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (NON_GIT_WALK_SKIP.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = toPosix(path.relative(repoRoot, full));
+      if (rel === ".trellis/.runtime" || rel.startsWith(".trellis/.runtime/")) continue;
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile()) {
+        out.push(rel);
+      }
+    }
+  }
+  visit(repoRoot);
+  return out.sort();
+}
+
+function listCandidateRepoFiles(repoRoot: string, gitAvailable: boolean): string[] {
+  return gitAvailable ? listTrackedAndUntrackedFiles(repoRoot) : walkRepoFilesFallback(repoRoot);
+}
+
+function snapshotCoveredFiles(repoRoot: string, spec: SpecDoc, allRepoFiles: string[]): Record<string, string> {
+  const matched = allRepoFiles
+    .filter((f) => {
+      if (f === spec.relPath) return false;
+      if (spec.ignore.length > 0 && matchesAnyGlob(f, spec.ignore)) return false;
+      return matchesAnyGlob(f, spec.covers);
+    })
+    .sort();
+
+  const files: Record<string, string> = {};
+  for (const f of matched) {
+    const abs = path.join(repoRoot, f);
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        files[f] = hashFileNormalized(abs);
+      }
+    } catch {
+      // ignore transiently removed file
+    }
+  }
+  return files;
+}
+
 export function discoverSpecs(repoRoot: string): SpecDoc[] {
   const specRoot = path.join(repoRoot, DIR_TRELLIS, "spec");
   const files = walkMarkdownFiles(specRoot);
@@ -141,77 +214,50 @@ export function discoverSpecs(repoRoot: string): SpecDoc[] {
     const content = fs.readFileSync(absPath, "utf8");
     const { covers, ignore } = parseSpecFrontmatter(content);
     const baseName = path.basename(absPath).toLowerCase();
-    // Skip directory README.md unless it explicitly declares covers:
     if (baseName === "readme.md" && covers.length === 0) continue;
     docs.push({ relPath, absPath, covers, ignore });
   }
   return docs;
 }
 
-export function readAckMap(repoRoot: string): Record<string, string> {
+export function readAckMap(repoRoot: string): Record<string, SpecAckEntry> {
   const raw = readJson<Record<string, unknown>>(path.join(repoRoot, ACK_REL_PATH));
   if (!raw || typeof raw !== "object") return {};
-  const clean: Record<string, string> = {};
+  const clean: Record<string, SpecAckEntry> = {};
   for (const [k, v] of Object.entries(raw)) {
-    if (typeof v === "string" && v.trim()) {
-      clean[toPosix(k)] = v.trim();
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const obj = v as { specHash?: unknown; files?: unknown };
+    if (typeof obj.specHash !== "string" || !obj.specHash.trim()) continue;
+    if (!obj.files || typeof obj.files !== "object" || Array.isArray(obj.files)) continue;
+    const files: Record<string, string> = {};
+    for (const [fk, fv] of Object.entries(obj.files as Record<string, unknown>)) {
+      if (typeof fv === "string" && fv.trim()) {
+        files[toPosix(fk)] = fv.trim();
+      }
     }
+    clean[toPosix(k)] = { specHash: obj.specHash.trim(), files };
   }
   return clean;
 }
 
-export function writeAckMap(repoRoot: string, map: Record<string, string>): void {
-  const sorted: Record<string, string> = {};
+export function writeAckMap(repoRoot: string, map: Record<string, SpecAckEntry>): void {
+  const sorted: Record<string, SpecAckEntry> = {};
   for (const key of Object.keys(map).sort()) {
-    sorted[key] = map[key];
+    const entry = map[key];
+    const sortedFiles: Record<string, string> = {};
+    for (const fk of Object.keys(entry.files).sort()) {
+      sortedFiles[fk] = entry.files[fk];
+    }
+    sorted[key] = { specHash: entry.specHash, files: sortedFiles };
   }
   writeJsonAtomic(path.join(repoRoot, ACK_REL_PATH), sorted);
 }
 
-export function resolveSpecBaseCommit(
+export function matchSpecs(
   repoRoot: string,
-  specRelPath: string,
-  ackMap: Record<string, string>,
-): { baseCommit: string | null; note?: string } {
-  const specLast = getFileLastCommit(repoRoot, specRelPath);
-  const acked = ackMap[specRelPath];
-
-  if (!acked) {
-    return { baseCommit: specLast };
-  }
-
-  if (!commitExists(repoRoot, acked)) {
-    return {
-      baseCommit: specLast,
-      note: `acked commit ${acked.slice(0, 8)} missing (rebased/squashed); fell back to spec last commit`,
-    };
-  }
-
-  if (!specLast) {
-    return { baseCommit: acked };
-  }
-
-  if (specLast === acked) {
-    return { baseCommit: acked };
-  }
-
-  if (isAncestor(repoRoot, specLast, acked)) {
-    return { baseCommit: acked };
-  }
-
-  if (isAncestor(repoRoot, acked, specLast)) {
-    return { baseCommit: specLast };
-  }
-
-  // Diverged histories: conservatively use merge-base so drift is never missed
-  const mb = getMergeBase(repoRoot, specLast, acked);
-  return {
-    baseCommit: mb ?? specLast,
-    note: `acked commit ${acked.slice(0, 8)} diverged from spec commit; used merge-base`,
-  };
-}
-
-export function matchSpecs(repoRoot: string, explicitTargets?: string[]): SpecMatchResult {
+  explicitTargets?: string[],
+  options: { baseCommit?: string | null } = {},
+): SpecMatchResult {
   const specs = discoverSpecs(repoRoot);
   const globalSpecs = specs.filter((s) => s.covers.length === 0).map((s) => s.relPath);
   const scopedSpecs = specs.filter((s) => s.covers.length > 0);
@@ -228,8 +274,12 @@ export function matchSpecs(repoRoot: string, explicitTargets?: string[]): SpecMa
         return trailingSlash && rel && !rel.endsWith("/") ? `${rel}/` : rel;
       })
       .filter(Boolean);
+  } else if (isGitRepo(repoRoot)) {
+    targets = options.baseCommit
+      ? getChangedFilesSince(repoRoot, options.baseCommit)
+      : getWorkingTreeChangedFiles(repoRoot);
   } else {
-    targets = isGitRepo(repoRoot) ? getWorkingTreeChangedFiles(repoRoot) : [];
+    targets = [];
   }
 
   const matched: Array<{ spec: string; matchedBy: string[] }> = [];
@@ -237,7 +287,6 @@ export function matchSpecs(repoRoot: string, explicitTargets?: string[]): SpecMa
     const hits: string[] = [];
     for (const target of targets) {
       const clean = target.replace(/\/+$/, "");
-      if (spec.ignore.length > 0 && matchesAnyGlob(clean, spec.ignore)) continue;
       let isDirHint = target.endsWith("/");
       if (!isDirHint) {
         try {
@@ -249,6 +298,7 @@ export function matchSpecs(repoRoot: string, explicitTargets?: string[]): SpecMa
           // ignore
         }
       }
+      if (isTargetIgnored(target, isDirHint, spec.ignore)) continue;
       if (spec.covers.some((pat) => patternIntersectsTarget(pat, target, isDirHint))) {
         hits.push(target);
       }
@@ -258,7 +308,7 @@ export function matchSpecs(repoRoot: string, explicitTargets?: string[]): SpecMa
     }
   }
 
-  return { mode, targets, matched, globalSpecs };
+  return { mode, baseCommit: options.baseCommit ?? null, targets, matched, globalSpecs };
 }
 
 function deriveModuleArea(relFile: string): string | null {
@@ -276,21 +326,66 @@ function deriveModuleArea(relFile: string): string | null {
   return `${dir}/`;
 }
 
-export function checkSpecs(repoRoot: string): SpecCheckResult {
+function diffFileHashMaps(prev: Record<string, string>, curr: Record<string, string>): string[] {
+  const changed = new Set<string>();
+  for (const [f, h] of Object.entries(curr)) {
+    if (prev[f] !== h) changed.add(f);
+  }
+  for (const f of Object.keys(prev)) {
+    if (!(f in curr)) changed.add(f);
+  }
+  return Array.from(changed).sort();
+}
+
+export function checkSpecs(repoRoot: string, options: { baseCommit?: string | null } = {}): SpecCheckResult {
   const specs = discoverSpecs(repoRoot);
   const globalSpecs = specs.filter((s) => s.covers.length === 0).map((s) => s.relPath);
   const scopedSpecs = specs.filter((s) => s.covers.length > 0);
   const ackMap = readAckMap(repoRoot);
   const gitAvailable = isGitRepo(repoRoot);
+  const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
 
   const stale: StaleSpecEntry[] = [];
 
   for (const spec of scopedSpecs) {
-    const { baseCommit, note } = gitAvailable
-      ? resolveSpecBaseCommit(repoRoot, spec.relPath, ackMap)
-      : { baseCommit: null, note: "not a git repository" };
+    const currentSpecHash = hashFileNormalized(spec.absPath);
+    const ack = ackMap[spec.relPath];
 
-    const changed = gitAvailable ? getChangedFilesSince(repoRoot, baseCommit) : [];
+    if (ack && ack.specHash === currentSpecHash) {
+      const currentFiles = snapshotCoveredFiles(repoRoot, spec, allRepoFiles);
+      const changedFiles = diffFileHashMaps(ack.files, currentFiles);
+      if (changedFiles.length > 0) {
+        stale.push({
+          spec: spec.relPath,
+          basis: "content-hash",
+          baseCommit: null,
+          changedFiles,
+        });
+      }
+      continue;
+    }
+
+    // No ack yet OR Spec itself was edited since last ack -> invalidate old ack and fall back to spec's last git commit
+    const note = ack ? "spec edited since last ack; fell back to spec last git commit" : undefined;
+    if (!gitAvailable) {
+      if (ack) {
+        const currentFiles = snapshotCoveredFiles(repoRoot, spec, allRepoFiles);
+        const changedFiles = diffFileHashMaps(ack.files, currentFiles);
+        if (changedFiles.length > 0) {
+          stale.push({
+            spec: spec.relPath,
+            basis: "content-hash",
+            baseCommit: null,
+            note: "spec edited since last ack (non-git repo)",
+            changedFiles,
+          });
+        }
+      }
+      continue;
+    }
+
+    const specLast = getFileLastCommit(repoRoot, spec.relPath);
+    const changed = getChangedFilesSince(repoRoot, specLast);
     const hits = changed.filter((f) => {
       if (f === spec.relPath) return false;
       if (spec.ignore.length > 0 && matchesAnyGlob(f, spec.ignore)) return false;
@@ -300,23 +395,24 @@ export function checkSpecs(repoRoot: string): SpecCheckResult {
     if (hits.length > 0) {
       stale.push({
         spec: spec.relPath,
-        baseCommit,
+        basis: "git-fallback",
+        baseCommit: specLast,
         note,
         changedFiles: hits,
       });
     }
   }
 
-  // Informational check for newly changed/added areas not covered by ANY scoped spec
   const unmappedSet = new Set<string>();
   if (gitAvailable) {
-    const workingChanged = getWorkingTreeChangedFiles(repoRoot);
-    for (const f of workingChanged) {
+    const recentChanged = options.baseCommit
+      ? getChangedFilesSince(repoRoot, options.baseCommit)
+      : getWorkingTreeChangedFiles(repoRoot);
+    for (const f of recentChanged) {
       const area = deriveModuleArea(f);
       if (!area) continue;
       const covered = scopedSpecs.some(
-        (s) =>
-          matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)),
+        (s) => matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)),
       );
       if (!covered) {
         unmappedSet.add(area);
@@ -332,15 +428,10 @@ export function checkSpecs(repoRoot: string): SpecCheckResult {
   };
 }
 
-export function ackSpec(repoRoot: string, specArg: string): { specRelPath: string; commit: string } {
-  if (!isGitRepo(repoRoot)) {
-    throw new Error("`tlx spec ack` requires a git repository with at least one commit.");
-  }
-  const head = getHeadCommit(repoRoot);
-  if (!head) {
-    throw new Error("No commits found in git repository (HEAD does not exist yet).");
-  }
-
+export function ackSpec(
+  repoRoot: string,
+  specArg: string,
+): { specRelPath: string; specHash: string; fileCount: number } {
   const specs = discoverSpecs(repoRoot);
   const cleanArg = toPosix(specArg.trim());
   const prefixed = cleanArg.startsWith(`${DIR_TRELLIS}/spec/`) ? cleanArg : `${DIR_TRELLIS}/spec/${cleanArg}`;
@@ -348,9 +439,18 @@ export function ackSpec(repoRoot: string, specArg: string): { specRelPath: strin
   if (!found) {
     throw new Error(`Spec "${specArg}" not found under .trellis/spec/.`);
   }
+  if (found.covers.length === 0) {
+    throw new Error(`Spec "${found.relPath}" has no covers: frontmatter (global cross-cutting specs do not need ack).`);
+  }
+
+  const gitAvailable = isGitRepo(repoRoot);
+  const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
+  const specHash = hashFileNormalized(found.absPath);
+  const files = snapshotCoveredFiles(repoRoot, found, allRepoFiles);
 
   const ackMap = readAckMap(repoRoot);
-  ackMap[found.relPath] = head;
+  ackMap[found.relPath] = { specHash, files };
   writeAckMap(repoRoot, ackMap);
-  return { specRelPath: found.relPath, commit: head };
+
+  return { specRelPath: found.relPath, specHash, fileCount: Object.keys(files).length };
 }

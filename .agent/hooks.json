@@ -1,0 +1,30 @@
+{
+  "trellisx": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "tlx hook pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*(edit|write|replace|command|bash|swarm|subagent).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tlx hook pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "tlx hook stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -2,19 +2,24 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { scanTestDiff } from "../core/diff-tests.js";
+import { parseFlags } from "../core/flags.js";
+import { isGitRepo, resolveGitCommit } from "../core/git.js";
 import {
   DIR_RUNTIME,
   DIR_TRELLIS,
+  equalsRelPath,
   findRepoRoot,
   isPathInside,
   readJson,
   relPosix,
   sanitizeSessionId,
-  toPosix,
   writeJsonAtomic,
 } from "../core/paths.js";
+import { checkSpecs } from "../core/spec.js";
 import {
   isPlanPlaceholderUntouched,
+  listActiveTasks,
   readSessionState,
   resolveActiveTask,
   sessionFilePath,
@@ -28,6 +33,11 @@ export interface AgyHookInput {
   lastUserInput?: string;
   transcriptPath?: string;
   transcript_path?: string;
+  executionNum?: number;
+  terminationReason?: string;
+  error?: string;
+  fullyIdle?: boolean;
+  continuationActive?: boolean;
   toolCall?: {
     name?: string;
     args?: Record<string, unknown>;
@@ -48,26 +58,78 @@ export interface PreToolUseOutput {
   overwrite?: Record<string, unknown>;
 }
 
+export interface StopOutput {
+  decision?: "continue";
+  reason?: string;
+}
+
 const SPAWN_WINDOW_MS = 15_000;
 const CHILD_TTL_MS = 24 * 60 * 60 * 1000;
+const TAIL_READ_BYTES = 64 * 1024;
+const MAX_STOP_FINGERPRINTS = 20;
+
+interface ChildSessionEntry {
+  ts: number;
+  parentId?: string;
+}
+
+function agyStateDirReadOnly(repoRoot: string): string {
+  return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "agy");
+}
 
 function agyStateDir(repoRoot: string): string {
-  const dir = path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "agy");
+  const dir = agyStateDirReadOnly(repoRoot);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
+function extractTargetFilePath(args: Record<string, unknown>): string {
+  for (const key of ["Path", "path", "TargetFile", "target_file", "file_path", "filePath"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+function extractCommandLine(args: Record<string, unknown>): { key: string; cmd: string } | null {
+  for (const key of ["CommandLine", "command", "cmd"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) return { key, cmd: val.trim() };
+  }
+  return null;
+}
+
+/**
+ * Resolves the target repository root for a hook event.
+ * Priority:
+ *  1. For file edit/write/replace tool calls, walk up from `toolCall.args.Path` first (multi-workspace safe)
+ *  2. `data.cwd`
+ *  3. `process.cwd()`
+ *  4. `data.workspacePaths[]`
+ */
 export function resolveHookRepoRoot(data: AgyHookInput): string | null {
   const candidates: string[] = [];
+
+  const toolCall = data.toolCall;
+  if (toolCall && typeof toolCall === "object" && toolCall.args && typeof toolCall.args === "object") {
+    const rawTarget = extractTargetFilePath(toolCall.args);
+    if (rawTarget) {
+      const baseCwd = (typeof data.cwd === "string" && data.cwd.trim()) || process.cwd();
+      const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+      candidates.push(path.dirname(absTarget));
+    }
+  }
+
+  if (typeof data.cwd === "string" && data.cwd.trim()) {
+    candidates.push(data.cwd.trim());
+  }
+  candidates.push(process.cwd());
+
   if (Array.isArray(data.workspacePaths)) {
     for (const p of data.workspacePaths) {
       if (typeof p === "string" && p.trim()) candidates.push(p.trim());
     }
   }
-  if (typeof data.cwd === "string" && data.cwd.trim()) {
-    candidates.push(data.cwd.trim());
-  }
-  candidates.push(process.cwd());
 
   for (const cand of candidates) {
     const root = findRepoRoot(cand);
@@ -76,19 +138,96 @@ export function resolveHookRepoRoot(data: AgyHookInput): string | null {
   return null;
 }
 
-function isGitWorktree(repoRoot: string): boolean {
-  try {
-    return fs.statSync(path.join(repoRoot, ".git")).isFile();
-  } catch {
-    return false;
+function normalizeChildEntry(raw: unknown): ChildSessionEntry | null {
+  if (typeof raw === "number") return { ts: raw };
+  if (raw && typeof raw === "object") {
+    const obj = raw as { ts?: unknown; parentId?: unknown };
+    if (typeof obj.ts === "number") {
+      return typeof obj.parentId === "string" && obj.parentId.trim()
+        ? { ts: obj.ts, parentId: obj.parentId.trim() }
+        : { ts: obj.ts };
+    }
   }
+  return null;
 }
 
-function recordChildSession(repoRoot: string, convId: string): void {
+function readActiveSpawnParent(repoRoot: string, excludeConvId: string): string | undefined {
+  const winPath = path.join(agyStateDirReadOnly(repoRoot), "spawn_window.json");
+  const win = readJson<{ parentId?: string; expiresAt?: number }>(winPath);
+  if (
+    win?.parentId &&
+    win.parentId !== excludeConvId &&
+    typeof win.expiresAt === "number" &&
+    Date.now() <= win.expiresAt
+  ) {
+    return win.parentId;
+  }
+  return undefined;
+}
+
+function recordChildSession(repoRoot: string, convId: string, parentId?: string): void {
   if (!convId) return;
   const now = Date.now();
   const regPath = path.join(agyStateDir(repoRoot), "child_sessions.json");
-  const prev = readJson<{ sessions?: Record<string, number> }>(regPath);
+  const prev = readJson<{ sessions?: Record<string, unknown> }>(regPath);
+  const sessions: Record<string, ChildSessionEntry> = {};
+  let existingParent: string | undefined;
+  if (prev?.sessions) {
+    for (const [k, raw] of Object.entries(prev.sessions)) {
+      const entry = normalizeChildEntry(raw);
+      if (entry && now - entry.ts < CHILD_TTL_MS) {
+        sessions[k] = entry;
+        if (k === convId && entry.parentId) {
+          existingParent = entry.parentId;
+        }
+      }
+    }
+  }
+  const effectiveParent =
+    (parentId && parentId !== convId ? parentId : undefined) ??
+    existingParent ??
+    readActiveSpawnParent(repoRoot, convId);
+  sessions[convId] = effectiveParent ? { ts: now, parentId: effectiveParent } : { ts: now };
+  writeJsonAtomic(regPath, { sessions });
+}
+
+function removeChildSession(repoRoot: string, convId: string): void {
+  if (!convId) return;
+  const regPath = path.join(agyStateDirReadOnly(repoRoot), "child_sessions.json");
+  const prev = readJson<{ sessions?: Record<string, unknown> }>(regPath);
+  if (prev?.sessions && convId in prev.sessions) {
+    delete prev.sessions[convId];
+    writeJsonAtomic(regPath, { sessions: prev.sessions });
+  }
+}
+
+function getChildSessionEntry(repoRoot: string, convId: string): ChildSessionEntry | null {
+  if (!convId) return null;
+  const regPath = path.join(agyStateDirReadOnly(repoRoot), "child_sessions.json");
+  const prev = readJson<{ sessions?: Record<string, unknown> }>(regPath);
+  const entry = normalizeChildEntry(prev?.sessions?.[convId]);
+  if (!entry || Date.now() - entry.ts >= CHILD_TTL_MS) return null;
+  return entry;
+}
+
+function isKnownChildSession(repoRoot: string, convId: string): boolean {
+  return getChildSessionEntry(repoRoot, convId) !== null;
+}
+
+function getChildParentId(repoRoot: string, convId: string): string | null {
+  const entry = getChildSessionEntry(repoRoot, convId);
+  if (entry?.parentId && entry.parentId !== convId) return entry.parentId;
+  return readActiveSpawnParent(repoRoot, convId) ?? null;
+}
+
+function markSessionTouched(repoRoot: string, convId: string): void {
+  const sid = sanitizeSessionId(convId || "default");
+  const now = Date.now();
+  const touchPath = path.join(agyStateDir(repoRoot), "touched_sessions.json");
+  const prev = readJson<{ sessions?: Record<string, number> }>(touchPath);
+  if (typeof prev?.sessions?.[sid] === "number" && now - prev.sessions[sid] < 60_000) {
+    return;
+  }
   const sessions: Record<string, number> = {};
   if (prev?.sessions) {
     for (const [k, ts] of Object.entries(prev.sessions)) {
@@ -97,16 +236,55 @@ function recordChildSession(repoRoot: string, convId: string): void {
       }
     }
   }
-  sessions[convId] = now;
-  writeJsonAtomic(regPath, { sessions });
+  sessions[sid] = now;
+  writeJsonAtomic(touchPath, { sessions });
 }
 
-function isKnownChildSession(repoRoot: string, convId: string): boolean {
-  if (!convId) return false;
-  const regPath = path.join(agyStateDir(repoRoot), "child_sessions.json");
-  const prev = readJson<{ sessions?: Record<string, number> }>(regPath);
-  const ts = prev?.sessions?.[convId];
+function isSessionTouched(repoRoot: string, convId: string): boolean {
+  const sid = sanitizeSessionId(convId || "default");
+  const touchPath = path.join(agyStateDirReadOnly(repoRoot), "touched_sessions.json");
+  const prev = readJson<{ sessions?: Record<string, number> }>(touchPath);
+  const ts = prev?.sessions?.[sid];
   return typeof ts === "number" && Date.now() - ts < CHILD_TTL_MS;
+}
+
+interface StopDedupEntry {
+  ts: number;
+  fingerprints: string[];
+}
+
+function hasSeenStopFingerprint(repoRoot: string, sessionId: string, fingerprint: string): boolean {
+  const dedupPath = path.join(agyStateDirReadOnly(repoRoot), "stop_dedup.json");
+  const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
+  const entry = prev?.sessions?.[sessionId];
+  if (!entry || typeof entry.ts !== "number" || Date.now() - entry.ts >= CHILD_TTL_MS) return false;
+  return Array.isArray(entry.fingerprints) && entry.fingerprints.includes(fingerprint);
+}
+
+function recordStopFingerprint(repoRoot: string, sessionId: string, fingerprint: string): void {
+  const now = Date.now();
+  const dedupPath = path.join(agyStateDir(repoRoot), "stop_dedup.json");
+  const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
+  const sessions: Record<string, StopDedupEntry> = {};
+  if (prev?.sessions) {
+    for (const [k, entry] of Object.entries(prev.sessions)) {
+      if (entry && typeof entry.ts === "number" && now - entry.ts < CHILD_TTL_MS && Array.isArray(entry.fingerprints)) {
+        sessions[k] = { ts: entry.ts, fingerprints: entry.fingerprints.slice(-MAX_STOP_FINGERPRINTS) };
+      }
+    }
+  }
+  const existing = sessions[sessionId]?.fingerprints ?? [];
+  const next = existing.includes(fingerprint) ? existing : [...existing, fingerprint].slice(-MAX_STOP_FINGERPRINTS);
+  sessions[sessionId] = { ts: now, fingerprints: next };
+  writeJsonAtomic(dedupPath, { sessions });
+}
+
+function isRepoCodeFileTarget(repoRoot: string, rawTarget: string): boolean {
+  if (!rawTarget) return false;
+  const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
+  if (!isPathInside(repoRoot, absTarget)) return false;
+  const trellisAbs = path.resolve(repoRoot, DIR_TRELLIS);
+  return !isPathInside(trellisAbs, absTarget);
 }
 
 function recordSpawnWindow(repoRoot: string, parentId: string, count: number): void {
@@ -132,7 +310,7 @@ function recordSpawnWindow(repoRoot: string, parentId: string, count: number): v
 function claimSpawnWindow(repoRoot: string, convId: string): boolean {
   if (!convId) return false;
   const now = Date.now();
-  const winPath = path.join(agyStateDir(repoRoot), "spawn_window.json");
+  const winPath = path.join(agyStateDirReadOnly(repoRoot), "spawn_window.json");
   const win = readJson<{ parentId?: string; expiresAt?: number; remaining?: number }>(winPath);
   if (
     win?.parentId &&
@@ -147,7 +325,7 @@ function claimSpawnWindow(repoRoot: string, convId: string): boolean {
       expiresAt: win.expiresAt,
       remaining: win.remaining - 1,
     });
-    recordChildSession(repoRoot, convId);
+    recordChildSession(repoRoot, convId, win.parentId);
     return true;
   }
   return false;
@@ -165,54 +343,109 @@ function resolveTranscriptPath(data: AgyHookInput): string | null {
   return fs.existsSync(inferred) ? inferred : null;
 }
 
-function isTranscriptChildAgent(data: AgyHookInput): boolean {
+function inspectTranscriptFirstLine(data: AgyHookInput): "user" | "child" | "unknown" {
   const tp = resolveTranscriptPath(data);
-  if (!tp) return false;
+  if (!tp) return "unknown";
   try {
     const fd = fs.openSync(tp, "r");
-    const buf = Buffer.alloc(4096);
-    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
-    fs.closeSync(fd);
-    const firstLine = buf
-      .subarray(0, bytes)
-      .toString("utf8")
-      .split(/\r?\n/)
-      .find((l) => l.trim().length > 0);
-    if (!firstLine) return false;
-    const parsed = JSON.parse(firstLine) as { source?: string; type?: string; content?: string };
-    return (
-      parsed.source === "SYSTEM" &&
-      parsed.type === "SYSTEM_MESSAGE" &&
-      typeof parsed.content === "string" &&
-      parsed.content.includes("[Message]")
-    );
-  } catch {
-    return false;
-  }
-}
+    let chunk = "";
+    let bytes = 0;
+    try {
+      const buf = Buffer.alloc(4096);
+      bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+      chunk = buf.subarray(0, bytes).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const newlineIdx = chunk.indexOf("\n");
+    const firstLine = (newlineIdx >= 0 ? chunk.slice(0, newlineIdx) : chunk).trim();
+    if (!firstLine) return "unknown";
 
-function getLatestUserInputStep(transcriptPath: string): number | null {
-  try {
-    const content = fs.readFileSync(transcriptPath, "utf8");
-    const lines = content.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i].trim();
-      if (!line || !line.includes("USER")) continue;
+    if (newlineIdx >= 0 || bytes < 4096) {
       try {
-        const item = JSON.parse(line) as { type?: string; source?: string; step_index?: unknown };
-        const isUserStep =
-          item.type === "USER_INPUT" || (typeof item.source === "string" && item.source.startsWith("USER"));
-        if (isUserStep && typeof item.step_index === "number" && Number.isInteger(item.step_index)) {
-          return item.step_index;
+        const parsed = JSON.parse(firstLine) as { source?: string; type?: string; content?: string };
+        if (parsed.type === "USER_INPUT" || (typeof parsed.source === "string" && parsed.source.startsWith("USER"))) {
+          return "user";
         }
+        if (
+          parsed.source === "SYSTEM" &&
+          parsed.type === "SYSTEM_MESSAGE" &&
+          typeof parsed.content === "string" &&
+          parsed.content.includes("[Message]")
+        ) {
+          return "child";
+        }
+        return "unknown";
       } catch {
-        // ignore malformed line
+        // fall through to header inspection on truncated/partial line
       }
     }
+
+    // Line 1 exceeded 4KB (e.g. long user prompt or Swarm worker brief): classify O(1) from JSON header fields
+    if (/"type"\s*:\s*"USER_INPUT"/.test(firstLine) || /"source"\s*:\s*"USER/.test(firstLine)) {
+      return "user";
+    }
+    if (
+      /"source"\s*:\s*"SYSTEM"/.test(firstLine) &&
+      /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine) &&
+      firstLine.includes("[Message]")
+    ) {
+      return "child";
+    }
   } catch {
-    // ignore read error
+    // ignore
+  }
+  return "unknown";
+}
+
+function scanUserStepFromText(text: string): number | null {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line || !line.includes("USER")) continue;
+    try {
+      const item = JSON.parse(line) as { type?: string; source?: string; step_index?: unknown };
+      const isUserStep =
+        item.type === "USER_INPUT" || (typeof item.source === "string" && item.source.startsWith("USER"));
+      if (isUserStep && typeof item.step_index === "number" && Number.isInteger(item.step_index)) {
+        return item.step_index;
+      }
+    } catch {
+      // ignore truncated/malformed line
+    }
   }
   return null;
+}
+
+/**
+ * Reads the latest USER_INPUT step_index from the tail of transcript.jsonl in O(1) IO
+ * for long sessions, falling back to full scan only if no USER_INPUT appeared in the tail chunk.
+ */
+function getLatestUserInputStep(transcriptPath: string): number | null {
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (stat.size <= TAIL_READ_BYTES) {
+      return scanUserStepFromText(fs.readFileSync(transcriptPath, "utf8"));
+    }
+
+    const fd = fs.openSync(transcriptPath, "r");
+    try {
+      const buf = Buffer.alloc(TAIL_READ_BYTES);
+      const startPos = stat.size - TAIL_READ_BYTES;
+      const bytes = fs.readSync(fd, buf, 0, TAIL_READ_BYTES, startPos);
+      const tailText = buf.subarray(0, bytes).toString("utf8");
+      const firstNewline = tailText.indexOf("\n");
+      const aligned = firstNewline >= 0 ? tailText.slice(firstNewline + 1) : tailText;
+      const fromTail = scanUserStepFromText(aligned);
+      if (fromTail !== null) return fromTail;
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return scanUserStepFromText(fs.readFileSync(transcriptPath, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 function computeTurnFingerprint(data: AgyHookInput, fallbackNextSeq: number): string {
@@ -251,16 +484,34 @@ function isEstablishedMainSession(repoRoot: string, convId: string): boolean {
 
 function isChildOrWorkerSession(repoRoot: string, data: AgyHookInput): boolean {
   const convId = (data.conversationId || "").trim();
-  if (isGitWorktree(repoRoot)) return true;
-  if (isKnownChildSession(repoRoot, convId)) return true;
-  if (hasSwarmWorkerPromptMarker(data) || isTranscriptChildAgent(data)) {
+
+  // 1. Positive transcript evidence: USER_INPUT root is definitely a main session (self-heal stale child entry)
+  const firstKind = inspectTranscriptFirstLine(data);
+  if (firstKind === "user") {
+    removeChildSession(repoRoot, convId);
+    return false;
+  }
+  if (firstKind === "child" || hasSwarmWorkerPromptMarker(data)) {
     if (convId) recordChildSession(repoRoot, convId);
     return true;
   }
-  // Never let an already-established main session claim another session's spawn window
+
+  // 2. Known child registry
+  if (isKnownChildSession(repoRoot, convId)) return true;
+
+  // 3. Never let an already-established main session claim another session's spawn window
   if (isEstablishedMainSession(repoRoot, convId)) return false;
+
+  // 4. Short spawn window for newly launched inherit-workspace subagents/workers
   if (claimSpawnWindow(repoRoot, convId)) return true;
   return false;
+}
+
+export function rewriteSessionCommand(cmd: string, sessionId: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    return `$env:TLX_SESSION_ID='${sessionId}'; ${cmd}`;
+  }
+  return `export TLX_SESSION_ID='${sessionId}'; ${cmd}`;
 }
 
 export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreInvocationOutput {
@@ -285,15 +536,36 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
       sess.lastInjectedStatusSig = null;
       dirty = true;
     }
+
+    // 1A: If unbound session opens in a repo with active task(s), emit a 1-line hint ONCE per session (no lock)
+    const repoTasks = listActiveTasks(repoRoot);
+    if (repoTasks.length > 0 && !sess.unboundHintShown) {
+      sess.unboundHintShown = true;
+      writeSessionState(repoRoot, sess);
+      const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: `[tlx] Active task(s) in repo: ${summary}. Run \`tlx task use <slug>\` to continue; ignore for unrelated work.`,
+            },
+          },
+        ],
+      };
+    }
+
     if (dirty) writeSessionState(repoRoot, sess);
-    // Zero-injection when no active task
+    return {};
+  }
+
+  if (active.record.status !== "planning" && active.record.status !== "building") {
+    if (dirty) writeSessionState(repoRoot, sess);
     return {};
   }
 
   const statusSig = `${active.record.slug}:${active.record.status}`;
   if (sess.lastInjectedTurn === sess.turnSeq && sess.lastInjectedStatusSig === statusSig) {
     if (dirty) writeSessionState(repoRoot, sess);
-    // Deduplicate across multi-step tool loops within the same user turn
     return {};
   }
 
@@ -301,16 +573,12 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
   sess.lastInjectedStatusSig = statusSig;
   writeSessionState(repoRoot, sess);
 
-  let statusLine: string;
-  if (active.record.status === "planning") {
-    statusLine =
-      `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
-      `Next: finish plan.md, present to user, wait for approval in next turn, then run \`tlx task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`;
-  } else {
-    statusLine =
-      `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
-      `Next: implement per plan.md -> read-only tlx-verify (delivery.md) -> commit & \`tlx task archive ${active.record.slug}\`.`;
-  }
+  const statusLine =
+    active.record.status === "planning"
+      ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
+        `Next: finish plan.md, present to user, wait for approval in next turn, then run \`tlx task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
+      : `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
+        `Next: implement per plan.md -> read-only tlx-verify (delivery.md) -> commit & \`tlx task archive ${active.record.slug}\`.`;
 
   return {
     injectSteps: [
@@ -323,30 +591,23 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
   };
 }
 
-function extractTargetFilePath(args: Record<string, unknown>): string {
-  for (const key of ["Path", "path", "TargetFile", "target_file", "file_path", "filePath"]) {
-    const val = args[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
+function tokenizeShellArgs(segment: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3]);
   }
-  return "";
-}
-
-function extractCommandLine(args: Record<string, unknown>): { key: string; cmd: string } | null {
-  for (const key of ["CommandLine", "command", "cmd"]) {
-    const val = args[key];
-    if (typeof val === "string" && val.trim()) return { key, cmd: val.trim() };
-  }
-  return null;
+  return tokens;
 }
 
 function parseTlxTaskStartSlug(cmd: string): { isStart: boolean; slug?: string } {
-  const m = cmd.match(/\btlx\s+task\s+start(?:\s+([a-zA-Z0-9._/-]+))?/);
+  const m = cmd.match(/\btlx\s+task\s+start\b(.*)$/s);
   if (!m) return { isStart: false };
-  const candidate = m[1];
-  if (candidate && !candidate.startsWith("-")) {
-    return { isStart: true, slug: candidate };
-  }
-  return { isStart: true };
+  const tail = m[1].split(/&&|\|\||[;|\r\n]/)[0].trim();
+  if (!tail) return { isStart: true };
+  const { positional } = parseFlags(tokenizeShellArgs(tail));
+  return positional[0] ? { isStart: true, slug: positional[0] } : { isStart: true };
 }
 
 export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolUseOutput {
@@ -358,13 +619,24 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   const toolName = String(toolCall.name || "").trim().toLowerCase();
   const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
   const convId = (data.conversationId || "").trim();
+  const isFileWriteTool =
+    toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace");
 
-  // Child sessions / Swarm workers are exempt from main-session planning gates
   if (isChildOrWorkerSession(repoRoot, data)) {
+    // Propagate repo-code writes from Swarm/subagent workers back to parent coordinator for Stop gate fast-path
+    if (isFileWriteTool) {
+      const rawTarget = extractTargetFilePath(args);
+      if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
+        const parentId = getChildParentId(repoRoot, convId);
+        if (parentId) {
+          markSessionTouched(repoRoot, parentId);
+        }
+      }
+    }
     return { decision: "allow" };
   }
 
-  // Case 1: Swarm or subagent spawn -> open short spawn window so child sessions are auto-recognized
+  // Case 1: Swarm `add` or exact `invoke_subagent` -> open short spawn window (never on define_subagent/manage_subagents)
   if (toolName === "swarm" || toolName.endsWith("_swarm")) {
     const action = String(args.action || "").trim().toLowerCase();
     if (action === "add") {
@@ -379,7 +651,7 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     return { decision: "allow" };
   }
 
-  if (toolName.includes("subagent")) {
+  if (toolName === "invoke_subagent" || toolName.endsWith("_invoke_subagent")) {
     recordSpawnWindow(repoRoot, convId, 1);
     return { decision: "allow" };
   }
@@ -388,15 +660,17 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   const sess = readSessionState(repoRoot, sessionId);
   const active = resolveActiveTask(repoRoot, undefined, sessionId);
 
-  // Case 2: File edit / write tools -> enforce planning whitelist + record planWrittenTurn
-  if (toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace")) {
+  // Case 2: File edit / write / replace tools -> enforce planning whitelist + record planWrittenTurn + mark touched
+  if (isFileWriteTool) {
     const rawTarget = extractTargetFilePath(args);
     if (!rawTarget || !active || active.record.status !== "planning") {
+      if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
+        markSessionTouched(repoRoot, sessionId);
+      }
       return { decision: "allow" };
     }
 
     const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
-    // Do not block files outside the repository (e.g. Antigravity artifacts)
     if (!isPathInside(repoRoot, absTarget)) {
       return { decision: "allow" };
     }
@@ -406,7 +680,7 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
 
     if (isPathInside(taskAbs, absTarget) || isPathInside(runtimeAbs, absTarget)) {
       const rel = relPosix(repoRoot, absTarget);
-      if (rel === toPosix(path.join(active.relDir, "plan.md"))) {
+      if (rel && equalsRelPath(rel, path.posix.join(active.relDir, "plan.md"))) {
         sess.planWrittenTurn = sess.turnSeq;
         writeSessionState(repoRoot, sess);
       }
@@ -422,14 +696,14 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     };
   }
 
-  // Case 3: Shell command tool -> anti-same-turn self-approval check + TLX_SESSION_ID bridge
+  // Case 3: Shell command tool -> anti-same-turn self-approval check (no --force bypass!) + TLX_SESSION_ID bridge
   if (toolName.includes("command") || toolName.includes("bash")) {
     const extracted = extractCommandLine(args);
     if (!extracted) return { decision: "allow" };
     const { key, cmd } = extracted;
 
     const startInfo = parseTlxTaskStartSlug(cmd);
-    if (startInfo.isStart && !cmd.includes("--force")) {
+    if (startInfo.isStart) {
       const targetTask = resolveActiveTask(repoRoot, startInfo.slug, sessionId) ?? active;
       if (targetTask && targetTask.record.status === "planning") {
         if (isPlanPlaceholderUntouched(targetTask.absDir)) {
@@ -451,15 +725,16 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
       }
     }
 
-    // Bridge conversationId into TLX_SESSION_ID for `tlx task ...` commands
-    if (convId && /\btlx\s+task\b/.test(cmd) && !cmd.includes("TLX_SESSION_ID")) {
-      const rewritten =
-        process.platform === "win32"
-          ? `$env:TLX_SESSION_ID='${sessionId}'; ${cmd}`
-          : `TLX_SESSION_ID='${sessionId}' ${cmd}`;
+    // Track worktree/branch merges or patch applies as repo-code touches for Stop gate fast-path
+    if (/\bgit\s+(merge|cherry-pick|apply)\b/.test(cmd)) {
+      markSessionTouched(repoRoot, sessionId);
+    }
+
+    // Bridge conversationId into TLX_SESSION_ID for `tlx task ...`, `tlx spec ...`, and `tlx diff-tests` commands
+    if (convId && /\btlx\s+(task|spec|diff-tests)\b/.test(cmd) && !cmd.includes("TLX_SESSION_ID")) {
       return {
         decision: "allow",
-        overwrite: { [key]: rewritten },
+        overwrite: { [key]: rewriteSessionCommand(cmd, sessionId) },
       };
     }
   }
@@ -467,8 +742,94 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   return { decision: "allow" };
 }
 
+function resolveStopBaseCommit(repoRoot: string, taskBase: string | null | undefined): string | null {
+  if (!taskBase || !isGitRepo(repoRoot)) return null;
+  return resolveGitCommit(repoRoot, taskBase);
+}
+
+/**
+ * Stop hook: O(1) fast-path for untouched / read-only / child / planning sessions.
+ * Only when this session (or its spawned workers) actually modified non-.trellis repo files
+ * does it run stale-spec and weakened-test checks, deduplicated per (sessionId, fingerprint).
+ */
+export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
+  if (typeof data.terminationReason === "string" && data.terminationReason && data.terminationReason !== "NO_TOOL_CALL") {
+    return {};
+  }
+  if (data.fullyIdle === false || data.continuationActive === true) {
+    return {};
+  }
+  if (isChildOrWorkerSession(repoRoot, data)) {
+    return {};
+  }
+
+  const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
+  if (!isSessionTouched(repoRoot, sessionId)) {
+    return {};
+  }
+
+  const active = resolveActiveTask(repoRoot, undefined, sessionId);
+  if (active && active.record.status === "planning") {
+    return {};
+  }
+
+  const baseCommit = resolveStopBaseCommit(repoRoot, active?.record.baseCommit);
+  const specRes = checkSpecs(repoRoot, { baseCommit });
+  const testRes = scanTestDiff(repoRoot, baseCommit);
+  const riskyTests = testRes.modifiedExistingTests.filter(
+    (item) => item.deletedEntireFile || item.suspectedAssertionLines.length > 0,
+  );
+
+  if (specRes.stale.length === 0 && riskyTests.length === 0) {
+    return {};
+  }
+
+  const fpPayload = JSON.stringify({
+    stale: specRes.stale
+      .map((s) => ({ spec: s.spec, changed: [...s.changedFiles].sort() }))
+      .sort((a, b) => a.spec.localeCompare(b.spec)),
+    tests: riskyTests
+      .map((t) => ({
+        file: t.file,
+        del: t.deletedEntireFile,
+        cnt: t.removedLineCount,
+        lines: t.suspectedAssertionLines,
+      }))
+      .sort((a, b) => a.file.localeCompare(b.file)),
+  });
+  const fingerprint = crypto.createHash("sha256").update(fpPayload, "utf8").digest("hex").slice(0, 16);
+
+  if (hasSeenStopFingerprint(repoRoot, sessionId, fingerprint)) {
+    return {};
+  }
+  recordStopFingerprint(repoRoot, sessionId, fingerprint);
+
+  const parts: string[] = [];
+  if (specRes.stale.length > 0) {
+    const staleList = specRes.stale
+      .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
+      .join("; ");
+    parts.push(
+      `Stale Spec(s): ${staleList}. Sync affected Spec(s) if contracts/boundaries changed, or run \`tlx spec ack <spec>\` if no Spec update is needed.`,
+    );
+  }
+  if (riskyTests.length > 0) {
+    const testList = riskyTests
+      .map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`)
+      .join(", ");
+    parts.push(
+      `Existing test assertion diff detected in: ${testList}. Run \`tlx diff-tests\` to confirm no existing assertions were weakened or deleted without justification.`,
+    );
+  }
+
+  return {
+    decision: "continue",
+    reason: `[tlx stop gate] ${parts.join(" ")}`,
+  };
+}
+
 export function runAgyHook(mode: string, rawStdin: string): string {
-  const fallback: PreInvocationOutput | PreToolUseOutput =
+  const fallback: PreInvocationOutput | PreToolUseOutput | StopOutput =
     mode === "pre-tool-use" ? { decision: "allow" } : {};
 
   if (process.env.TLX_DISABLE_HOOKS === "1" || process.env.TRELLIS_DISABLE_HOOKS === "1") {
@@ -486,9 +847,11 @@ export function runAgyHook(mode: string, rawStdin: string): string {
     if (mode === "pre-tool-use") {
       return JSON.stringify(handlePreToolUse(repoRoot, data));
     }
+    if (mode === "stop") {
+      return JSON.stringify(handleStop(repoRoot, data));
+    }
     return JSON.stringify(fallback);
   } catch {
-    // Fail-open guaranteed
     return JSON.stringify(fallback);
   }
 }

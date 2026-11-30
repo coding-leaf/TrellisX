@@ -10,11 +10,27 @@ export function toPosix(p: string): string {
   return replaced.startsWith("./") ? replaced.slice(2) : replaced;
 }
 
+function isRelativeEscape(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../") || path.isAbsolute(rel);
+}
+
 export function findRepoRoot(startDir: string = process.cwd()): string | null {
   let cur = path.resolve(startDir);
+  try {
+    if (fs.existsSync(cur) && fs.statSync(cur).isFile()) {
+      cur = path.dirname(cur);
+    }
+  } catch {
+    // ignore
+  }
   while (true) {
-    if (fs.existsSync(path.join(cur, DIR_TRELLIS)) && fs.statSync(path.join(cur, DIR_TRELLIS)).isDirectory()) {
-      return cur;
+    const trellisDir = path.join(cur, DIR_TRELLIS);
+    try {
+      if (fs.existsSync(trellisDir) && fs.statSync(trellisDir).isDirectory()) {
+        return cur;
+      }
+    } catch {
+      // ignore
     }
     const parent = path.dirname(cur);
     if (parent === cur) return null;
@@ -26,7 +42,7 @@ export function relPosix(root: string, target: string): string | null {
   const absRoot = path.resolve(root);
   const absTarget = path.isAbsolute(target) ? path.resolve(target) : path.resolve(absRoot, target);
   const rel = path.relative(absRoot, absTarget);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (isRelativeEscape(rel)) {
     return null;
   }
   return toPosix(rel);
@@ -37,8 +53,16 @@ export function isPathInside(parent: string, child: string): boolean {
   const absChild = path.resolve(child);
   const rel = path.relative(absParent, absChild);
   if (rel === "") return true;
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
-  return true;
+  return !isRelativeEscape(rel);
+}
+
+export function equalsRelPath(a: string, b: string): boolean {
+  const pa = toPosix(a).replace(/\/+$/, "");
+  const pb = toPosix(b).replace(/\/+$/, "");
+  if (process.platform === "win32") {
+    return pa.toLowerCase() === pb.toLowerCase();
+  }
+  return pa === pb;
 }
 
 export function readJson<T>(filePath: string): T | null {

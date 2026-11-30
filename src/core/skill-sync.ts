@@ -3,12 +3,15 @@ import path from "node:path";
 import { DIR_TRELLIS, toPosix } from "./paths.js";
 
 const MANAGED_MARKER = ".tlx-managed";
-const DEFAULT_TARGETS = [".agents/skills", ".agent/skills"];
+// Project universal skills ONLY to `.agents/skills` (open standard natively read by AGY, Codex, OpenCode, etc.)
+// to avoid double-loading the same Skill twice inside Antigravity.
+const DEFAULT_TARGETS = [".agents/skills"];
 
 export interface SkillSyncResult {
   syncedSkills: string[];
   targets: string[];
   removedStale: string[];
+  skippedManual: string[];
 }
 
 function copyDirRecursive(src: string, dest: string): void {
@@ -45,12 +48,13 @@ export function syncSkills(repoRoot: string, targets: string[] = DEFAULT_TARGETS
   const enabled = listEnabledSkills(repoRoot);
   const enabledSet = new Set(enabled);
   const removedStale: string[] = [];
+  const skippedManual: string[] = [];
 
   for (const relTarget of targets) {
     const targetAbs = path.join(repoRoot, relTarget);
     fs.mkdirSync(targetAbs, { recursive: true });
 
-    // Remove only stale projections that carry `.tlx-managed` (never touch user-installed skills)
+    // Remove only stale projections that carry `.tlx-managed`
     for (const entry of fs.readdirSync(targetAbs, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const projDir = path.join(targetAbs, entry.name);
@@ -61,16 +65,21 @@ export function syncSkills(repoRoot: string, targets: string[] = DEFAULT_TARGETS
       }
     }
 
-    // Project all enabled skills cleanly
+    // Project all enabled skills cleanly — NEVER overwrite a manually installed non-managed skill of the same name
     for (const skillName of enabled) {
       const srcDir = path.join(skillsRoot, skillName);
       const destDir = path.join(targetAbs, skillName);
+      const marker = path.join(destDir, MANAGED_MARKER);
       if (fs.existsSync(destDir)) {
+        if (!fs.existsSync(marker)) {
+          skippedManual.push(toPosix(path.join(relTarget, skillName)));
+          continue;
+        }
         fs.rmSync(destDir, { recursive: true, force: true });
       }
       copyDirRecursive(srcDir, destDir);
       fs.writeFileSync(
-        path.join(destDir, MANAGED_MARKER),
+        marker,
         `managed by trellisx from .trellis/skills/${skillName}\n`,
         "utf8",
       );
@@ -81,5 +90,6 @@ export function syncSkills(repoRoot: string, targets: string[] = DEFAULT_TARGETS
     syncedSkills: enabled,
     targets,
     removedStale,
+    skippedManual,
   };
 }

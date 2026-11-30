@@ -3,11 +3,13 @@ import { toPosix } from "./paths.js";
 
 export interface ModifiedTestFile {
   file: string;
+  deletedEntireFile: boolean;
   removedLineCount: number;
   suspectedAssertionLines: string[];
 }
 
 export interface DiffTestsResult {
+  baseRef: string | null;
   modifiedExistingTests: ModifiedTestFile[];
   addedTestFiles: string[];
 }
@@ -31,25 +33,31 @@ export function isTestFilePath(relPath: string): boolean {
   return TEST_FILE_PATTERNS.some((re) => re.test(norm));
 }
 
-export function scanTestDiff(repoRoot: string, baseRef?: string): DiffTestsResult {
+export function scanTestDiff(repoRoot: string, baseRef?: string | null): DiffTestsResult {
+  const effectiveBase = baseRef || null;
   if (!isGitRepo(repoRoot)) {
-    return { modifiedExistingTests: [], addedTestFiles: [] };
+    return { baseRef: effectiveBase, modifiedExistingTests: [], addedTestFiles: [] };
   }
 
-  const rawDiff = getUnifiedDiff(repoRoot, baseRef);
+  const rawDiff = getUnifiedDiff(repoRoot, effectiveBase ?? undefined);
   const modifiedMap = new Map<string, ModifiedTestFile>();
   const addedSet = new Set<string>();
+  const seenInDiff = new Set<string>();
 
   let currentFile: string | null = null;
   let isNewFile = false;
+  let isDeletedFile = false;
 
   for (const line of rawDiff.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       currentFile = null;
       isNewFile = false;
+      isDeletedFile = false;
       const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
       if (m) {
         currentFile = toPosix(m[2]);
+        seenInDiff.add(toPosix(m[1]));
+        seenInDiff.add(toPosix(m[2]));
       }
       continue;
     }
@@ -57,17 +65,42 @@ export function scanTestDiff(repoRoot: string, baseRef?: string): DiffTestsResul
     if (line.startsWith("--- ")) {
       if (line.trim() === "--- /dev/null") {
         isNewFile = true;
+      } else {
+        const aPath = toPosix(line.slice(4).replace(/^a\//, "").trim());
+        if (aPath) {
+          currentFile = aPath;
+          seenInDiff.add(aPath);
+        }
       }
       continue;
     }
 
     if (line.startsWith("+++ ")) {
-      if (line.trim() !== "+++ /dev/null") {
+      if (line.trim() === "+++ /dev/null") {
+        isDeletedFile = true;
+        if (currentFile && isTestFilePath(currentFile)) {
+          let entry = modifiedMap.get(currentFile);
+          if (!entry) {
+            entry = {
+              file: currentFile,
+              deletedEntireFile: true,
+              removedLineCount: 0,
+              suspectedAssertionLines: [],
+            };
+            modifiedMap.set(currentFile, entry);
+          } else {
+            entry.deletedEntireFile = true;
+          }
+        }
+      } else {
         const bPath = toPosix(line.slice(4).replace(/^b\//, "").trim());
-        if (bPath) currentFile = bPath;
-      }
-      if (currentFile && isNewFile && isTestFilePath(currentFile)) {
-        addedSet.add(currentFile);
+        if (bPath) {
+          currentFile = bPath;
+          seenInDiff.add(bPath);
+        }
+        if (currentFile && isNewFile && isTestFilePath(currentFile)) {
+          addedSet.add(currentFile);
+        }
       }
       continue;
     }
@@ -79,7 +112,12 @@ export function scanTestDiff(repoRoot: string, baseRef?: string): DiffTestsResul
       if (!removedContent) continue;
       let entry = modifiedMap.get(currentFile);
       if (!entry) {
-        entry = { file: currentFile, removedLineCount: 0, suspectedAssertionLines: [] };
+        entry = {
+          file: currentFile,
+          deletedEntireFile: isDeletedFile,
+          removedLineCount: 0,
+          suspectedAssertionLines: [],
+        };
         modifiedMap.set(currentFile, entry);
       }
       entry.removedLineCount += 1;
@@ -89,19 +127,15 @@ export function scanTestDiff(repoRoot: string, baseRef?: string): DiffTestsResul
     }
   }
 
-  // Also capture untracked new test files
-  if (!baseRef) {
-    for (const f of getWorkingTreeChangedFiles(repoRoot)) {
-      if (isTestFilePath(f) && !modifiedMap.has(f)) {
-        // Only mark as added if not already modified in diff
-        if (!rawDiff.includes(`a/${f} `)) {
-          addedSet.add(f);
-        }
-      }
+  // Capture untracked new test files not yet staged/committed
+  for (const f of getWorkingTreeChangedFiles(repoRoot)) {
+    if (isTestFilePath(f) && !modifiedMap.has(f) && !seenInDiff.has(f)) {
+      addedSet.add(f);
     }
   }
 
   return {
+    baseRef: effectiveBase,
     modifiedExistingTests: Array.from(modifiedMap.values()).sort((a, b) => a.file.localeCompare(b.file)),
     addedTestFiles: Array.from(addedSet).sort(),
   };

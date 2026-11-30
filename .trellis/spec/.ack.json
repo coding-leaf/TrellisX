@@ -1,0 +1,21 @@
+{
+  ".trellis/spec/agy-hook-contract.md": {
+    "specHash": "ac39998792354de26955eb26bc30c3de",
+    "files": {
+      "src/hooks/agy.ts": "9769da75f2e2a1a1409bd95b7bc892db"
+    }
+  },
+  ".trellis/spec/spec-ack-contract.md": {
+    "specHash": "51a15d8a4d2ce5750733806cf46ab948",
+    "files": {
+      "src/core/glob.ts": "2cb1d256c842dc10d19184a9a57cdd22",
+      "src/core/spec.ts": "0eed123a5be31a3e37031349f8f33431"
+    }
+  },
+  ".trellis/spec/task-session-contract.md": {
+    "specHash": "849dc039168cade5d6b8702199a4f8d6",
+    "files": {
+      "src/core/task.ts": "941ff076922bca7b565f533a31fd49cf"
+    }
+  }
+}
