@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.trellis/.runtime/
+*.tsbuildinfo
+.DS_Store

@@ -1,0 +1,107 @@
+import { execFileSync } from "node:child_process";
+import { toPosix } from "./paths.js";
+export function runGit(cwd, args) {
+    try {
+        const stdout = execFileSync("git", args, {
+            cwd,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+            maxBuffer: 16 * 1024 * 1024,
+        });
+        return { ok: true, stdout: stdout.trimEnd(), stderr: "" };
+    }
+    catch (err) {
+        const e = err;
+        return {
+            ok: false,
+            stdout: typeof e.stdout === "string" ? e.stdout.trimEnd() : e.stdout?.toString("utf8").trimEnd() ?? "",
+            stderr: typeof e.stderr === "string" ? e.stderr.trimEnd() : e.stderr?.toString("utf8").trimEnd() ?? "",
+        };
+    }
+}
+export function isGitRepo(cwd) {
+    return runGit(cwd, ["rev-parse", "--is-inside-work-tree"]).ok;
+}
+export function getHeadCommit(cwd) {
+    const res = runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
+    return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+}
+export function commitExists(cwd, sha) {
+    if (!sha || !/^[0-9a-fA-F]{7,40}$/.test(sha.trim()))
+        return false;
+    return runGit(cwd, ["cat-file", "-e", `${sha.trim()}^{commit}`]).ok;
+}
+export function isAncestor(cwd, ancestor, descendant) {
+    return runGit(cwd, ["merge-base", "--is-ancestor", ancestor, descendant]).ok;
+}
+export function getMergeBase(cwd, a, b) {
+    const res = runGit(cwd, ["merge-base", a, b]);
+    return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+}
+export function getFileLastCommit(cwd, relPath) {
+    const res = runGit(cwd, ["log", "-1", "--format=%H", "--", toPosix(relPath)]);
+    return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+}
+function splitLines(raw) {
+    return raw
+        .split(/\r?\n/)
+        .map((line) => toPosix(line.trim()))
+        .filter(Boolean);
+}
+export function getWorkingTreeChangedFiles(cwd) {
+    const files = new Set();
+    const head = getHeadCommit(cwd);
+    if (head) {
+        const diffHead = runGit(cwd, ["diff", "--name-only", "HEAD"]);
+        if (diffHead.ok) {
+            for (const f of splitLines(diffHead.stdout))
+                files.add(f);
+        }
+    }
+    else {
+        const unstaged = runGit(cwd, ["diff", "--name-only"]);
+        if (unstaged.ok) {
+            for (const f of splitLines(unstaged.stdout))
+                files.add(f);
+        }
+        const staged = runGit(cwd, ["diff", "--cached", "--name-only"]);
+        if (staged.ok) {
+            for (const f of splitLines(staged.stdout))
+                files.add(f);
+        }
+    }
+    const untracked = runGit(cwd, ["ls-files", "--others", "--exclude-standard"]);
+    if (untracked.ok) {
+        for (const f of splitLines(untracked.stdout))
+            files.add(f);
+    }
+    return Array.from(files).sort();
+}
+export function getChangedFilesSince(cwd, baseCommit) {
+    const files = new Set(getWorkingTreeChangedFiles(cwd));
+    if (baseCommit && commitExists(cwd, baseCommit)) {
+        const head = getHeadCommit(cwd);
+        if (head && head !== baseCommit) {
+            const committed = runGit(cwd, ["diff", "--name-only", `${baseCommit}..HEAD`]);
+            if (committed.ok) {
+                for (const f of splitLines(committed.stdout))
+                    files.add(f);
+            }
+        }
+    }
+    return Array.from(files).sort();
+}
+export function getUnifiedDiff(cwd, baseRef) {
+    if (baseRef) {
+        const res = runGit(cwd, ["diff", "-U0", baseRef]);
+        return res.ok ? res.stdout : "";
+    }
+    const head = getHeadCommit(cwd);
+    if (head) {
+        const res = runGit(cwd, ["diff", "-U0", "HEAD"]);
+        return res.ok ? res.stdout : "";
+    }
+    const staged = runGit(cwd, ["diff", "--cached", "-U0"]);
+    const unstaged = runGit(cwd, ["diff", "-U0"]);
+    return [staged.ok ? staged.stdout : "", unstaged.ok ? unstaged.stdout : ""].filter(Boolean).join("\n");
+}

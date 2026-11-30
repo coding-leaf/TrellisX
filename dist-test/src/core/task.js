@@ -1,0 +1,205 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
+import { renderPlanTemplate } from "../templates/content.js";
+export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
+export function resolveSessionId(explicit) {
+    const raw = explicit || process.env.TLX_SESSION_ID || "default";
+    return sanitizeSessionId(raw);
+}
+export function tasksRootDir(repoRoot) {
+    return path.join(repoRoot, DIR_TRELLIS, "tasks");
+}
+export function sessionFilePath(repoRoot, sessionId) {
+    return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);
+}
+export function readSessionState(repoRoot, sessionId) {
+    const sid = sanitizeSessionId(sessionId);
+    const existing = readJson(sessionFilePath(repoRoot, sid));
+    if (existing && typeof existing === "object") {
+        return {
+            sessionId: sid,
+            taskDir: typeof existing.taskDir === "string" ? existing.taskDir : null,
+            slug: typeof existing.slug === "string" ? existing.slug : null,
+            turnSeq: typeof existing.turnSeq === "number" ? existing.turnSeq : 0,
+            planWrittenTurn: typeof existing.planWrittenTurn === "number" ? existing.planWrittenTurn : null,
+            lastTurnFingerprint: typeof existing.lastTurnFingerprint === "string" ? existing.lastTurnFingerprint : null,
+            lastInjectedTurn: typeof existing.lastInjectedTurn === "number" ? existing.lastInjectedTurn : null,
+            lastInjectedStatusSig: typeof existing.lastInjectedStatusSig === "string" ? existing.lastInjectedStatusSig : null,
+            updatedAt: typeof existing.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
+        };
+    }
+    return {
+        sessionId: sid,
+        taskDir: null,
+        slug: null,
+        turnSeq: 0,
+        planWrittenTurn: null,
+        lastTurnFingerprint: null,
+        lastInjectedTurn: null,
+        lastInjectedStatusSig: null,
+        updatedAt: new Date().toISOString(),
+    };
+}
+export function writeSessionState(repoRoot, state) {
+    state.updatedAt = new Date().toISOString();
+    writeJsonAtomic(sessionFilePath(repoRoot, state.sessionId), state);
+}
+function formatDatePrefix(d = new Date()) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+}
+export function listActiveTasks(repoRoot) {
+    const root = tasksRootDir(repoRoot);
+    if (!fs.existsSync(root))
+        return [];
+    const out = [];
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === "archive" || entry.name.startsWith("."))
+            continue;
+        const absDir = path.join(root, entry.name);
+        const rec = readJson(path.join(absDir, "task.json"));
+        if (rec && rec.slug && rec.status) {
+            out.push({
+                relDir: toPosix(path.join(DIR_TRELLIS, "tasks", entry.name)),
+                absDir,
+                record: rec,
+            });
+        }
+    }
+    return out.sort((a, b) => a.record.dirName.localeCompare(b.record.dirName));
+}
+export function resolveActiveTask(repoRoot, slugOrDir, sessionId) {
+    const all = listActiveTasks(repoRoot);
+    if (slugOrDir) {
+        const clean = toPosix(slugOrDir).replace(/\/+$/, "");
+        const base = path.posix.basename(clean);
+        return (all.find((t) => t.record.slug === clean ||
+            t.record.dirName === clean ||
+            t.relDir === clean ||
+            t.record.dirName === base ||
+            t.record.slug === base) ?? null);
+    }
+    const sid = resolveSessionId(sessionId);
+    const sess = readSessionState(repoRoot, sid);
+    if (!sess.taskDir)
+        return null;
+    const norm = toPosix(sess.taskDir);
+    return all.find((t) => t.relDir === norm || t.record.dirName === path.posix.basename(norm)) ?? null;
+}
+export function createTask(repoRoot, rawSlug, title, sessionId) {
+    const slug = rawSlug.trim().toLowerCase();
+    if (!SLUG_RE.test(slug)) {
+        throw new Error(`Invalid slug "${rawSlug}". Use lowercase letters, digits, '-' or '_' (e.g. "fix-auth-timeout").`);
+    }
+    const existing = listActiveTasks(repoRoot).find((t) => t.record.slug === slug);
+    if (existing) {
+        throw new Error(`Active task with slug "${slug}" already exists at ${existing.relDir}`);
+    }
+    const dirName = `${formatDatePrefix()}-${slug}`;
+    const absDir = path.join(tasksRootDir(repoRoot), dirName);
+    const relDir = toPosix(path.join(DIR_TRELLIS, "tasks", dirName));
+    fs.mkdirSync(absDir, { recursive: true });
+    const finalTitle = (title && title.trim()) || slug;
+    const record = {
+        slug,
+        dirName,
+        title: finalTitle,
+        status: "planning",
+        createdAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(path.join(absDir, "task.json"), record);
+    fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
+    const sid = resolveSessionId(sessionId);
+    const sess = readSessionState(repoRoot, sid);
+    sess.taskDir = relDir;
+    sess.slug = slug;
+    sess.planWrittenTurn = sess.turnSeq;
+    writeSessionState(repoRoot, sess);
+    return { relDir, absDir, record };
+}
+export function isPlanPlaceholderUntouched(taskAbsDir) {
+    const planPath = path.join(taskAbsDir, "plan.md");
+    if (!fs.existsSync(planPath))
+        return true;
+    const content = fs.readFileSync(planPath, "utf8");
+    return content.includes(PLAN_PLACEHOLDER_MARKER);
+}
+export function startTask(repoRoot, slugOrDir, options = {}) {
+    const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId);
+    if (!found) {
+        throw new Error(slugOrDir
+            ? `Task "${slugOrDir}" not found under .trellis/tasks/.`
+            : "No active task in this session. Pass a slug or run `tlx task create <slug>` first.");
+    }
+    if (!options.force && isPlanPlaceholderUntouched(found.absDir)) {
+        throw new Error(`Cannot start "${found.record.slug}": ${found.relDir}/plan.md still contains the untouched template placeholder (${PLAN_PLACEHOLDER_MARKER}). Fill in plan.md, present it to the user, and remove the placeholder first.`);
+    }
+    found.record.status = "building";
+    found.record.startedAt = new Date().toISOString();
+    writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
+    const sid = resolveSessionId(options.sessionId);
+    const sess = readSessionState(repoRoot, sid);
+    sess.taskDir = found.relDir;
+    sess.slug = found.record.slug;
+    writeSessionState(repoRoot, sess);
+    return found;
+}
+export function archiveTask(repoRoot, slugOrDir, sessionId) {
+    const found = resolveActiveTask(repoRoot, slugOrDir, sessionId);
+    if (!found) {
+        throw new Error(slugOrDir
+            ? `Task "${slugOrDir}" not found under .trellis/tasks/.`
+            : "No active task in this session. Pass a slug to archive.");
+    }
+    const archiveRoot = path.join(tasksRootDir(repoRoot), "archive");
+    fs.mkdirSync(archiveRoot, { recursive: true });
+    const destAbs = path.join(archiveRoot, found.record.dirName);
+    if (fs.existsSync(destAbs)) {
+        throw new Error(`Archive destination already exists: ${toPosix(path.relative(repoRoot, destAbs))}`);
+    }
+    found.record.status = "archived";
+    found.record.archivedAt = new Date().toISOString();
+    writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
+    fs.renameSync(found.absDir, destAbs);
+    // Append 1-line index entry (zero AI token cost, easy team/history lookup)
+    const indexAbs = path.join(archiveRoot, "index.md");
+    const hasDelivery = fs.existsSync(path.join(destAbs, "delivery.md"));
+    const docLink = hasDelivery
+        ? `[delivery.md](${found.record.dirName}/delivery.md)`
+        : `[plan.md](${found.record.dirName}/plan.md)`;
+    const safeTitle = found.record.title.replace(/\|/g, "\\|");
+    const dateStr = formatDatePrefix();
+    const row = `| ${dateStr} | ${found.record.slug} | ${safeTitle} | ${docLink} |\n`;
+    if (!fs.existsSync(indexAbs)) {
+        const header = "# Archived Tasks Index\n\n| Date | Slug | Title | Artifact |\n| :--- | :--- | :--- | :--- |\n";
+        fs.writeFileSync(indexAbs, header + row, "utf8");
+    }
+    else {
+        fs.appendFileSync(indexAbs, row, "utf8");
+    }
+    // Clear any session pointers referencing the archived task
+    const sessionsDir = path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions");
+    if (fs.existsSync(sessionsDir)) {
+        for (const f of fs.readdirSync(sessionsDir)) {
+            if (!f.endsWith(".json"))
+                continue;
+            const fp = path.join(sessionsDir, f);
+            const sess = readJson(fp);
+            if (sess && sess.taskDir && toPosix(sess.taskDir) === found.relDir) {
+                sess.taskDir = null;
+                sess.slug = null;
+                sess.planWrittenTurn = null;
+                writeSessionState(repoRoot, sess);
+            }
+        }
+    }
+    return {
+        archivedRelDir: toPosix(path.relative(repoRoot, destAbs)),
+        indexRelPath: toPosix(path.relative(repoRoot, indexAbs)),
+        record: found.record,
+    };
+}
