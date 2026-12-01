@@ -27,8 +27,8 @@ tlx init
 | `tlx task current / list` | 查看当前会话活跃任务 / 全部活跃任务 |
 | `tlx task archive [slug]` | 原子移动归档任务（防同名冲突）并向 `.trellis/tasks/archive/index.md` 追加 1 行索引 |
 | `tlx spec match [paths...]` | Plan 期显式传路径（支持目录递归交集与 `{a,b}`）、Build/Verify 期自动按任务 `baseCommit` 反向路由 Spec，并附全局横切 Spec 列表 |
-| `tlx spec check` | 基于 `.trellis/spec/.ack.json` 的内容哈希（`\r\n -> \n` 归一化、`specHash` 联动失效、遵循 `.gitignore`）与 git 回退做零 Token 标脏 |
-| `tlx spec ack <spec>` | 记录该 Spec 与覆盖文件的归一化内容指纹到 `.trellis/spec/.ack.json`（提交前即可 ack，连同业务代码一笔提交） |
+| `tlx spec check` | 基于 `watch:`（省略时回退 `covers:`）与 `.trellis/spec/.ack.json` 的内容哈希（`\r\n -> \n` 归一化、`specHash` 联动失效、遵循 `.gitignore`）及 git 回退做零 Token 标脏；支持 `watch: []` 仅路由不标脏 |
+| `tlx spec ack <spec>` | 记录该 Spec 与 `watch:`（省略时回退 `covers:`）覆盖文件的归一化内容指纹到 `.trellis/spec/.ack.json`（提交前即可 ack，连同业务代码一笔提交） |
 | `tlx diff-tests [--base ref]` | 确定性扫描 `git diff`（默认从任务 `baseCommit` 起）中被修改或删除的已有测试断言与整文件删除 |
 | `tlx skill sync` | 将 `.trellis/skills/*` 安全投影到 `.agents/skills/`（仅更新/清理带 `.tlx-managed` 标记的目录，保护同名手工 Skill） |
 | `tlx hook <pre-invocation\|pre-tool-use\|stop>` | Antigravity Hook 引擎：无任务 0 注入、未绑定会话 1 行轻提示、有任务去重 1~2 行状态、planning 白名单（含多级子代理继承）、防同轮自批、O(1) Stop 收尾门禁 |

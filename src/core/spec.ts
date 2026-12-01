@@ -15,6 +15,7 @@ export interface SpecDoc {
   relPath: string;
   absPath: string;
   covers: string[];
+  watch?: string[];
   ignore: string[];
 }
 
@@ -43,6 +44,7 @@ export interface SpecCheckResult {
   stale: StaleSpecEntry[];
   unmappedAreas: string[];
   checkedCount: number;
+  routeOnlySpecs: string[];
   globalSpecs: string[];
 }
 
@@ -89,34 +91,38 @@ export function hashFileNormalized(absPath: string): string {
   return hasher.digest("hex").slice(0, 32);
 }
 
-export function parseSpecFrontmatter(content: string): { covers: string[]; ignore: string[] } {
+export function parseSpecFrontmatter(content: string): { covers: string[]; watch?: string[]; ignore: string[] } {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return { covers: [], ignore: [] };
 
   const body = match[1];
-  const result: { covers: string[]; ignore: string[] } = { covers: [], ignore: [] };
-  let activeKey: "covers" | "ignore" | null = null;
+  const result: { covers: string[]; watch?: string[]; ignore: string[] } = { covers: [], ignore: [] };
+  let activeKey: "covers" | "watch" | "ignore" | null = null;
 
   for (const rawLine of body.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
 
-    const keyMatch = trimmed.match(/^(covers|ignore)\s*:\s*(.*)$/);
+    const keyMatch = trimmed.match(/^(covers|watch|ignore)\s*:\s*(.*)$/);
     if (keyMatch) {
-      activeKey = keyMatch[1] as "covers" | "ignore";
+      activeKey = keyMatch[1] as "covers" | "watch" | "ignore";
+      if (activeKey === "watch" && result.watch === undefined) {
+        result.watch = [];
+      }
+      const targetList = activeKey === "watch" ? result.watch! : result[activeKey];
       const rest = keyMatch[2].replace(/\s+#.*$/, "").trim();
       if (rest.startsWith("[") && rest.endsWith("]")) {
         const inner = rest.slice(1, -1).trim();
         if (inner) {
           for (const part of inner.split(",")) {
             const val = stripQuotes(part.trim());
-            if (val) result[activeKey].push(val);
+            if (val) targetList.push(val);
           }
         }
         activeKey = null;
       } else if (rest) {
         const val = stripQuotes(rest);
-        if (val) result[activeKey].push(val);
+        if (val) targetList.push(val);
         activeKey = null;
       }
       continue;
@@ -129,11 +135,18 @@ export function parseSpecFrontmatter(content: string): { covers: string[]; ignor
 
     if (activeKey && trimmed.startsWith("-")) {
       const item = stripQuotes(trimmed.slice(1).replace(/\s+#.*$/, "").trim());
-      if (item) result[activeKey].push(item);
+      if (item) {
+        const targetList = activeKey === "watch" ? (result.watch ??= []) : result[activeKey];
+        targetList.push(item);
+      }
     }
   }
 
   return result;
+}
+
+export function getEffectiveWatch(spec: Pick<SpecDoc, "covers" | "watch">): string[] {
+  return spec.watch !== undefined ? spec.watch : spec.covers;
 }
 
 function stripQuotes(s: string): string {
@@ -181,12 +194,13 @@ function listCandidateRepoFiles(repoRoot: string, gitAvailable: boolean): string
   return gitAvailable ? listTrackedAndUntrackedFiles(repoRoot) : walkRepoFilesFallback(repoRoot);
 }
 
-function snapshotCoveredFiles(repoRoot: string, spec: SpecDoc, allRepoFiles: string[]): Record<string, string> {
+function snapshotWatchedFiles(repoRoot: string, spec: SpecDoc, allRepoFiles: string[]): Record<string, string> {
+  const watchPatterns = getEffectiveWatch(spec);
   const matched = allRepoFiles
     .filter((f) => {
       if (f === spec.relPath) return false;
       if (spec.ignore.length > 0 && matchesAnyGlob(f, spec.ignore)) return false;
-      return matchesAnyGlob(f, spec.covers);
+      return matchesAnyGlob(f, watchPatterns);
     })
     .sort();
 
@@ -212,10 +226,10 @@ export function discoverSpecs(repoRoot: string): SpecDoc[] {
   for (const absPath of files) {
     const relPath = toPosix(path.relative(repoRoot, absPath));
     const content = fs.readFileSync(absPath, "utf8");
-    const { covers, ignore } = parseSpecFrontmatter(content);
+    const { covers, watch, ignore } = parseSpecFrontmatter(content);
     const baseName = path.basename(absPath).toLowerCase();
-    if (baseName === "readme.md" && covers.length === 0) continue;
-    docs.push({ relPath, absPath, covers, ignore });
+    if (baseName === "readme.md" && covers.length === 0 && (watch === undefined || watch.length === 0)) continue;
+    docs.push(watch !== undefined ? { relPath, absPath, covers, watch, ignore } : { relPath, absPath, covers, ignore });
   }
   return docs;
 }
@@ -339,20 +353,27 @@ function diffFileHashMaps(prev: Record<string, string>, curr: Record<string, str
 
 export function checkSpecs(repoRoot: string, options: { baseCommit?: string | null } = {}): SpecCheckResult {
   const specs = discoverSpecs(repoRoot);
-  const globalSpecs = specs.filter((s) => s.covers.length === 0).map((s) => s.relPath);
+  const globalSpecs = specs
+    .filter((s) => s.covers.length === 0 && getEffectiveWatch(s).length === 0)
+    .map((s) => s.relPath);
   const scopedSpecs = specs.filter((s) => s.covers.length > 0);
+  const watchedSpecs = specs.filter((s) => getEffectiveWatch(s).length > 0);
+  const routeOnlySpecs = specs
+    .filter((s) => s.covers.length > 0 && getEffectiveWatch(s).length === 0)
+    .map((s) => s.relPath);
   const ackMap = readAckMap(repoRoot);
   const gitAvailable = isGitRepo(repoRoot);
   const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
 
   const stale: StaleSpecEntry[] = [];
 
-  for (const spec of scopedSpecs) {
+  for (const spec of watchedSpecs) {
+    const watchPatterns = getEffectiveWatch(spec);
     const currentSpecHash = hashFileNormalized(spec.absPath);
     const ack = ackMap[spec.relPath];
 
     if (ack && ack.specHash === currentSpecHash) {
-      const currentFiles = snapshotCoveredFiles(repoRoot, spec, allRepoFiles);
+      const currentFiles = snapshotWatchedFiles(repoRoot, spec, allRepoFiles);
       const changedFiles = diffFileHashMaps(ack.files, currentFiles);
       if (changedFiles.length > 0) {
         stale.push({
@@ -369,7 +390,7 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
     const note = ack ? "spec edited since last ack; fell back to spec last git commit" : undefined;
     if (!gitAvailable) {
       if (ack) {
-        const currentFiles = snapshotCoveredFiles(repoRoot, spec, allRepoFiles);
+        const currentFiles = snapshotWatchedFiles(repoRoot, spec, allRepoFiles);
         const changedFiles = diffFileHashMaps(ack.files, currentFiles);
         if (changedFiles.length > 0) {
           stale.push({
@@ -389,7 +410,7 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
     const hits = changed.filter((f) => {
       if (f === spec.relPath) return false;
       if (spec.ignore.length > 0 && matchesAnyGlob(f, spec.ignore)) return false;
-      return matchesAnyGlob(f, spec.covers);
+      return matchesAnyGlob(f, watchPatterns);
     });
 
     if (hits.length > 0) {
@@ -423,7 +444,8 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
   return {
     stale,
     unmappedAreas: Array.from(unmappedSet).sort(),
-    checkedCount: scopedSpecs.length,
+    checkedCount: watchedSpecs.length,
+    routeOnlySpecs,
     globalSpecs,
   };
 }
@@ -439,16 +461,28 @@ export function ackSpec(
   if (!found) {
     throw new Error(`Spec "${specArg}" not found under .trellis/spec/.`);
   }
-  if (found.covers.length === 0) {
-    throw new Error(`Spec "${found.relPath}" has no covers: frontmatter (global cross-cutting specs do not need ack).`);
+  const watchPatterns = getEffectiveWatch(found);
+  if (watchPatterns.length === 0) {
+    if (found.covers.length > 0) {
+      throw new Error(
+        `Spec "${found.relPath}" has watch: [] (route-only spec does not participate in staleness checks or ack).`,
+      );
+    }
+    throw new Error(`Spec "${found.relPath}" has no covers:/watch: frontmatter (global cross-cutting specs do not need ack).`);
   }
 
   const gitAvailable = isGitRepo(repoRoot);
   const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
   const specHash = hashFileNormalized(found.absPath);
-  const files = snapshotCoveredFiles(repoRoot, found, allRepoFiles);
+  const files = snapshotWatchedFiles(repoRoot, found, allRepoFiles);
 
+  const watchedRelSet = new Set(specs.filter((s) => getEffectiveWatch(s).length > 0).map((s) => s.relPath));
   const ackMap = readAckMap(repoRoot);
+  for (const key of Object.keys(ackMap)) {
+    if (!watchedRelSet.has(key)) {
+      delete ackMap[key];
+    }
+  }
   ackMap[found.relPath] = { specHash, files };
   writeAckMap(repoRoot, ackMap);
 

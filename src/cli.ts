@@ -44,9 +44,9 @@ Usage:
   tlx spec match [paths...] [--base <ref>] [--session <id>]
       Route relevant Specs via covers: (explicit paths in Plan, or task/git diff when omitted)
   tlx spec check [--base <ref>] [--session <id>]
-      Check stale Specs via content hash (.ack.json) / git fallback + report unmapped areas
+      Check stale Specs via watch: (fallback covers:) content hash / git fallback + unmapped areas
   tlx spec ack <spec-path>
-      Record normalized content hashes in .trellis/spec/.ack.json (works before commit)
+      Record normalized watch: (fallback covers:) hashes in .trellis/spec/.ack.json (works before commit)
 
   tlx diff-tests [--base <ref>] [--session <id>]
       Deterministic scan of modified/deleted existing test assertions in git diff
@@ -236,9 +236,9 @@ function main(): void {
       if (resolved.warning) console.warn(`Warning: ${resolved.warning}`);
       const res = checkSpecs(repoRoot, { baseCommit: resolved.baseCommit });
       if (res.stale.length === 0) {
-        console.log(`Spec Check: all ${res.checkedCount} scoped spec(s) are up to date.`);
+        console.log(`Spec Check: all ${res.checkedCount} watched spec(s) are up to date.`);
       } else {
-        console.log(`Spec Check: ${res.stale.length}/${res.checkedCount} scoped spec(s) may be stale:`);
+        console.log(`Spec Check: ${res.stale.length}/${res.checkedCount} watched spec(s) may be stale:`);
         for (const entry of res.stale) {
           const basisLabel =
             entry.basis === "content-hash"
@@ -251,6 +251,9 @@ function main(): void {
       }
       if (res.unmappedAreas.length > 0) {
         console.log(`FYI 未关联 Spec 的改动区域（仅供参考）：${res.unmappedAreas.join(", ")}`);
+      }
+      if (res.routeOnlySpecs.length > 0) {
+        console.log(`仅路由 Spec（watch: []，不参与标脏）：${res.routeOnlySpecs.join(", ")}`);
       }
       if (res.globalSpecs.length > 0) {
         console.log(`全局横切 Spec（不参与标脏）：${res.globalSpecs.join(", ")}`);

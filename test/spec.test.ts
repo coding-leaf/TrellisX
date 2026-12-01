@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { isTargetIgnored, matchesGlob, patternIntersectsTarget } from "../src/core/glob.js";
 import { initProject } from "../src/core/init.js";
-import { ackSpec, checkSpecs, matchSpecs } from "../src/core/spec.js";
+import { ackSpec, checkSpecs, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
 import { createTask } from "../src/core/task.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -137,6 +137,90 @@ test("2B content-hash .ack.json: pre-commit ack stays clean after commit, CRLF-s
     const withUnmapped = checkSpecs(repo);
     assert.ok(withUnmapped.unmappedAreas.includes("internal/billing/"));
     assert.ok(withUnmapped.unmappedAreas.includes("web/src/views/billing/"));
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("watch: frontmatter decouples routing (covers) from staleness tracking (watch / watch: [])", () => {
+  // Frontmatter parsing cases
+  assert.equal(parseSpecFrontmatter("---\ncovers:\n  - src/**\n---\n").watch, undefined);
+  assert.deepEqual(parseSpecFrontmatter("---\ncovers:\n  - src/**\nwatch: []\n---\n").watch, []);
+  assert.deepEqual(
+    parseSpecFrontmatter("---\ncovers:\n  - src/**\nwatch:\n  - src/config.ts\n  - src/guard.ts\n---\n").watch,
+    ["src/config.ts", "src/guard.ts"],
+  );
+  assert.deepEqual(parseSpecFrontmatter("---\ncovers: [src/**]\nwatch: [src/a.ts, src/b.ts]\n---\n").watch, [
+    "src/a.ts",
+    "src/b.ts",
+  ]);
+  assert.deepEqual(parseSpecFrontmatter("---\ncovers: src/**\nwatch: src/a.ts\n---\n").watch, ["src/a.ts"]);
+
+  const repo = makeGitRepo();
+  try {
+    // 1. Decoupled spec: covers whole src/app/** for routing, watches only src/app/config.ts
+    fs.mkdirSync(path.join(repo, "src/app/pages"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/app/config.ts"), "export const cfg = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/app/pages/home.ts"), "export const home = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/backend/app-rules.md"),
+      `---\ncovers:\n  - "src/app/**"\nwatch:\n  - "src/app/config.ts"\n---\n# App Rules\n`,
+      "utf8",
+    );
+
+    // 2. Route-only spec: covers src/docs/** for routing, watch: [] excludes from staleness & ack
+    fs.mkdirSync(path.join(repo, "src/docs"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/docs/guide.ts"), "export const g = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/backend/route-only.md"),
+      `---\ncovers:\n  - "src/docs/**"\nwatch: []\n---\n# Route Only\n`,
+      "utf8",
+    );
+
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "add watch and route-only specs");
+
+    // Routing uses covers: for both decoupled and route-only specs
+    const matchRes = matchSpecs(repo, ["src/app/pages/home.ts", "src/docs/guide.ts"]);
+    assert.deepEqual(
+      matchRes.matched.map((m) => m.spec).sort(),
+      [".trellis/spec/backend/app-rules.md", ".trellis/spec/backend/route-only.md"],
+    );
+
+    // Ack decoupled spec -> hashes ONLY watch: files (1 file: config.ts, NOT home.ts)
+    const acked = ackSpec(repo, "backend/app-rules.md");
+    assert.equal(acked.fileCount, 1);
+
+    // Route-only spec refuses ack with clear error
+    assert.throws(() => ackSpec(repo, "backend/route-only.md"), /watch: \[\]/);
+
+    // Editing consumer files (home.ts, guide.ts) MUST NOT mark either spec stale AND MUST NOT trigger unmappedAreas
+    fs.writeFileSync(path.join(repo, "src/app/pages/home.ts"), "export const home = 2;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/docs/guide.ts"), "export const g = 2;\n", "utf8");
+    const checkConsumer = checkSpecs(repo);
+    assert.equal(checkConsumer.stale.length, 0);
+    assert.equal(checkConsumer.checkedCount, 2); // api.md (fallback covers) + app-rules.md (explicit watch)
+    assert.deepEqual(checkConsumer.routeOnlySpecs, [".trellis/spec/backend/route-only.md"]);
+    assert.equal(checkConsumer.unmappedAreas.includes("src/app/pages/"), false);
+    assert.equal(checkConsumer.unmappedAreas.includes("src/docs/"), false);
+
+    // Editing watched definer file (config.ts) MUST mark app-rules.md stale
+    fs.writeFileSync(path.join(repo, "src/app/config.ts"), "export const cfg = 2;\n", "utf8");
+    const checkDefiner = checkSpecs(repo);
+    assert.equal(checkDefiner.stale.length, 1);
+    assert.equal(checkDefiner.stale[0].spec, ".trellis/spec/backend/app-rules.md");
+    assert.deepEqual(checkDefiner.stale[0].changedFiles, ["src/app/config.ts"]);
+
+    // Switching app-rules.md to watch: [] and acking api.md prunes app-rules.md from .ack.json
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/backend/app-rules.md"),
+      `---\ncovers:\n  - "src/app/**"\nwatch: []\n---\n# App Rules\n`,
+      "utf8",
+    );
+    ackSpec(repo, "backend/api.md");
+    const ackMap = readAckMap(repo);
+    assert.equal(".trellis/spec/backend/app-rules.md" in ackMap, false);
+    assert.equal(".trellis/spec/backend/api.md" in ackMap, true);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

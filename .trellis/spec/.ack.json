@@ -6,10 +6,10 @@
     }
   },
   ".trellis/spec/spec-ack-contract.md": {
-    "specHash": "51a15d8a4d2ce5750733806cf46ab948",
+    "specHash": "e7bfcda251e502091e55976972d1a8ba",
     "files": {
       "src/core/glob.ts": "2cb1d256c842dc10d19184a9a57cdd22",
-      "src/core/spec.ts": "0eed123a5be31a3e37031349f8f33431"
+      "src/core/spec.ts": "c1651b932b19ba25f9349bf227f014bc"
     }
   },
   ".trellis/spec/task-session-contract.md": {
