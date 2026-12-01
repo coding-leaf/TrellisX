@@ -41,11 +41,18 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
     assert.equal(started.record.status, "building");
     assert.ok(started.record.startedAt);
 
-    // Add delivery.md and archive
+    // Add delivery.md and archive (also verifies freeCycleStartTurn resets to turnSeq + 1)
+    const sessPath = path.join(repo, ".trellis/.runtime/sessions/sess-1.json");
+    const sessPreArchive = readSessionState(repo, "sess-1");
+    assert.equal(sessPreArchive.freeCycleStartTurn, 1);
+    sessPreArchive.turnSeq = 6;
+    fs.writeFileSync(sessPath, JSON.stringify(sessPreArchive, null, 2), "utf8");
+
     fs.writeFileSync(path.join(created.absDir, "delivery.md"), "# Delivery\n", "utf8");
     const archived1 = archiveTask(repo, "fix-auth", "sess-1");
     assert.equal(archived1.record.status, "archived");
     assert.equal(resolveActiveTask(repo, undefined, "sess-1"), null);
+    assert.equal(readSessionState(repo, "sess-1").freeCycleStartTurn, 7);
 
     // Re-create same slug on the same day and archive a second time -> suffix -2 must not collide
     const created2 = createTask(repo, "fix-auth", "Fix auth round 2", "sess-1");

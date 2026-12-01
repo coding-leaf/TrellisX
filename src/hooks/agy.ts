@@ -279,12 +279,204 @@ function recordStopFingerprint(repoRoot: string, sessionId: string, fingerprint:
   writeJsonAtomic(dedupPath, { sessions });
 }
 
-function isRepoCodeFileTarget(repoRoot: string, rawTarget: string): boolean {
+function isRepoCodeFileTarget(repoRoot: string, rawTarget: string, baseCwd: string = repoRoot): boolean {
   if (!rawTarget) return false;
-  const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
+  const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd || repoRoot, rawTarget);
   if (!isPathInside(repoRoot, absTarget)) return false;
   const trellisAbs = path.resolve(repoRoot, DIR_TRELLIS);
   return !isPathInside(trellisAbs, absTarget);
+}
+
+function isColdStartGateEnabled(): boolean {
+  const raw = (process.env.TLX_COLD_START_GATE || "").trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off";
+}
+
+function isColdStartBypassInput(input: unknown): boolean {
+  if (typeof input !== "string") return false;
+  return /^\s*!go(?:\s|$)/i.test(input);
+}
+
+function isColdStartLocked(sess: { turnSeq: number; freeCycleStartTurn: number }): boolean {
+  if (!isColdStartGateEnabled()) return false;
+  return sess.turnSeq <= sess.freeCycleStartTurn;
+}
+
+function buildColdStartDenyReason(repoRoot: string, targetDesc: string, isChild = false): string {
+  const buildingSlugs = listActiveTasks(repoRoot)
+    .filter((t) => t.record.status === "building")
+    .map((t) => t.record.slug);
+  const resumeHint =
+    buildingSlugs.length > 0
+      ? ` If resuming an existing task (${buildingSlugs.join(", ")}), run \`tlx task use <slug>\` first to unlock immediately.`
+      : "";
+  const actor = isChild ? "Child/subagent write to" : "Editing";
+  return (
+    `[tlx cold-start gate] First turn without an active task is read-only; ${actor} ${targetDesc} is blocked. ` +
+    `Do NOT bypass via shell commands/scripts. ` +
+    `For ambiguous or multi-module work, ask 2-4 focused questions (with recommendations) or run \`tlx task create <slug>\`; ` +
+    `for a clear small fix, state your planned change in 1-3 lines and wait for the user's next turn to unlock (or prefix prompt with \`!go\`).` +
+    resumeHint
+  );
+}
+
+function splitShellSegments(cmd: string): string[] {
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+        cur += cmd[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n" || ch === ";") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "|") {
+      if (cmd[i + 1] === "|") i += 1;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && cmd[i + 1] === "&") {
+      i += 1;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function findUnquotedRepoRedirect(seg: string, repoRoot: string, baseCwd: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < seg.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      let j = i + 1;
+      if (seg[j] === ">") j += 1;
+      if (seg[j] === "&") continue; // fd duplication like 2>&1, 1>&2
+      while (j < seg.length && /\s/.test(seg[j])) j += 1;
+      if (j >= seg.length) continue;
+
+      let target = "";
+      if (seg[j] === "'" || seg[j] === '"') {
+        const q = seg[j];
+        j += 1;
+        while (j < seg.length && seg[j] !== q) {
+          target += seg[j];
+          j += 1;
+        }
+      } else {
+        while (j < seg.length && !/[\s;&|<>]/.test(seg[j])) {
+          target += seg[j];
+          j += 1;
+        }
+      }
+      const norm = target.trim();
+      if (!norm) continue;
+      if (/^(?:\/dev\/null|nul|\$null)$/i.test(norm)) continue;
+      if (isRepoCodeFileTarget(repoRoot, norm, baseCwd)) return true;
+    }
+  }
+  return false;
+}
+
+function detectObviousShellFileWrite(cmd: string, repoRoot: string, baseCwd: string = repoRoot): string | null {
+  for (const rawSeg of splitShellSegments(cmd)) {
+    if (findUnquotedRepoRedirect(rawSeg, repoRoot, baseCwd)) {
+      return "output redirect";
+    }
+    // Strip leading POSIX env assignments like `FOO=bar cmd ...`
+    const seg = rawSeg.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, "").trim();
+    if (!seg) continue;
+
+    if (/^sed\b.*(?:\s-[a-zA-Z]*i[a-zA-Z]*(?:\s|$|=|['".])|\s--in-place\b)/i.test(seg)) {
+      return "sed -i";
+    }
+    if (/^perl\b.*\s-[a-zA-Z]*i[a-zA-Z]*(?:\s|$|=|['".])/i.test(seg)) {
+      return "perl -i";
+    }
+    if (/^patch\b/i.test(seg)) {
+      return "patch";
+    }
+    const gitMut = seg.match(/^git\s+(apply|merge|cherry-pick|revert)\b/i);
+    if (gitMut) {
+      return `git ${gitMut[1].toLowerCase()}`;
+    }
+    const psWrite = seg.match(/^(set-content|add-content|out-file)\b/i);
+    if (psWrite) {
+      const tokens = tokenizeShellArgs(seg).slice(1);
+      let pathArg: string | undefined;
+      for (let i = 0; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (/^-(?:path|literalpath|filepath)$/i.test(tok) && tokens[i + 1]) {
+          pathArg = tokens[i + 1];
+          break;
+        }
+      }
+      if (!pathArg) {
+        pathArg = tokens.find((t) => !t.startsWith("-"));
+      }
+      if (!pathArg || (!/^(?:\/dev\/null|nul|\$null)$/i.test(pathArg) && isRepoCodeFileTarget(repoRoot, pathArg, baseCwd))) {
+        return psWrite[1];
+      }
+    }
+    if (/^tee\b/i.test(seg)) {
+      const targets = tokenizeShellArgs(seg).slice(1).filter((t) => !t.startsWith("-"));
+      if (targets.some((t) => !/^(?:\/dev\/null|nul|\$null)$/i.test(t) && isRepoCodeFileTarget(repoRoot, t, baseCwd))) {
+        return "tee";
+      }
+    }
+    if (
+      /^(?:node|python|python3|py)\b/i.test(seg) &&
+      /\s(?:-[ec]|--eval)\b/i.test(seg) &&
+      /(?:\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bopen\s*\([^)]*['"][wa])/i.test(
+        seg,
+      )
+    ) {
+      return "inline script file write";
+    }
+  }
+  return null;
+}
+
+function isGitMutationCommand(cmd: string): boolean {
+  for (const rawSeg of splitShellSegments(cmd)) {
+    const seg = rawSeg.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/, "").trim();
+    if (/^git\s+(?:merge|cherry-pick|apply)\b/i.test(seg)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function recordSpawnWindow(repoRoot: string, parentId: string, count: number): void {
@@ -529,6 +721,10 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
     sess.lastTurnFingerprint = fingerprint;
     dirty = true;
   }
+  if (isColdStartBypassInput(data.lastUserInput) && sess.freeCycleStartTurn >= sess.turnSeq) {
+    sess.freeCycleStartTurn = sess.turnSeq - 1;
+    dirty = true;
+  }
 
   const active = resolveActiveTask(repoRoot, undefined, sessionId);
   if (!active) {
@@ -619,17 +815,23 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   const toolName = String(toolCall.name || "").trim().toLowerCase();
   const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
   const convId = (data.conversationId || "").trim();
+  const baseCwd = (typeof data.cwd === "string" && data.cwd.trim()) || repoRoot;
   const isFileWriteTool =
     toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace");
+  const isCommandTool = toolName.includes("command") || toolName.includes("bash");
 
   if (isChildOrWorkerSession(repoRoot, data)) {
     const parentId = getChildParentId(repoRoot, convId);
+    const parentSid = parentId ? sanitizeSessionId(parentId) : null;
+    const parentActive = parentSid ? resolveActiveTask(repoRoot, undefined, parentSid) : null;
+    const parentColdStartLocked =
+      parentSid !== null && !parentActive && isColdStartLocked(readSessionState(repoRoot, parentSid));
+
     if (isFileWriteTool) {
       const rawTarget = extractTargetFilePath(args);
       if (parentId) {
-        const parentActive = resolveActiveTask(repoRoot, undefined, sanitizeSessionId(parentId));
         if (parentActive && parentActive.record.status === "planning" && rawTarget) {
-          const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
+          const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
           const researchAbs = path.resolve(repoRoot, parentActive.relDir, "research");
           if (isPathInside(repoRoot, absTarget) && !isPathInside(researchAbs, absTarget)) {
             const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
@@ -640,16 +842,42 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
                 `Only "${parentActive.relDir}/research/**" may be written by subagents/workers during planning.`,
             };
           }
+        } else if (parentColdStartLocked && isRepoCodeFileTarget(repoRoot, rawTarget, baseCwd)) {
+          const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+          const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
+          return {
+            decision: "deny",
+            reason: buildColdStartDenyReason(repoRoot, `"${rel}"`, true),
+          };
         }
         // Propagate repo-code writes from Swarm/subagent workers back to parent coordinator for Stop gate fast-path
-        if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
+        if (isRepoCodeFileTarget(repoRoot, rawTarget, baseCwd)) {
           markSessionTouched(repoRoot, parentId);
+        }
+      }
+    } else if (isCommandTool) {
+      if (parentColdStartLocked) {
+        const extracted = extractCommandLine(args);
+        if (extracted) {
+          const shellWriteHit = detectObviousShellFileWrite(extracted.cmd, repoRoot, baseCwd);
+          if (shellWriteHit) {
+            return {
+              decision: "deny",
+              reason: buildColdStartDenyReason(repoRoot, `shell command (${shellWriteHit})`, true),
+            };
+          }
         }
       }
     } else if (toolName === "swarm" || toolName.endsWith("_swarm")) {
       const action = String(args.action || "").trim().toLowerCase();
       if (action === "add") {
         const wsMode = String(args.workspace || "inherit").trim().toLowerCase();
+        if (parentColdStartLocked && (wsMode === "share" || wsMode === "branch")) {
+          return {
+            decision: "deny",
+            reason: buildColdStartDenyReason(repoRoot, `isolated swarm workspace (${wsMode})`, true),
+          };
+        }
         if (wsMode === "inherit") {
           let count = 1;
           if (Array.isArray(args.tasks) && args.tasks.length > 0) count = args.tasks.length;
@@ -663,11 +891,22 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     return { decision: "allow" };
   }
 
-  // Case 1: Swarm `add` or exact `invoke_subagent` -> open short spawn window (never on define_subagent/manage_subagents)
+  const sessionId = sanitizeSessionId(convId || "default");
+  const sess = readSessionState(repoRoot, sessionId);
+  const active = resolveActiveTask(repoRoot, undefined, sessionId);
+  const coldStartLocked = !active && isColdStartLocked(sess);
+
+  // Case 1: Swarm `add` or exact `invoke_subagent` -> block isolated write-workspaces in cold-start, open short spawn window
   if (toolName === "swarm" || toolName.endsWith("_swarm")) {
     const action = String(args.action || "").trim().toLowerCase();
     if (action === "add") {
       const wsMode = String(args.workspace || "inherit").trim().toLowerCase();
+      if (coldStartLocked && (wsMode === "share" || wsMode === "branch")) {
+        return {
+          decision: "deny",
+          reason: buildColdStartDenyReason(repoRoot, `isolated swarm workspace (${wsMode})`),
+        };
+      }
       if (wsMode === "inherit") {
         let count = 1;
         if (Array.isArray(args.tasks) && args.tasks.length > 0) count = args.tasks.length;
@@ -683,48 +922,54 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     return { decision: "allow" };
   }
 
-  const sessionId = sanitizeSessionId(convId || "default");
-  const sess = readSessionState(repoRoot, sessionId);
-  const active = resolveActiveTask(repoRoot, undefined, sessionId);
-
-  // Case 2: File edit / write / replace tools -> enforce planning whitelist + record planWrittenTurn + mark touched
+  // Case 2: File edit / write / replace tools -> enforce planning whitelist + cold-start gate + record planWrittenTurn + mark touched
   if (isFileWriteTool) {
     const rawTarget = extractTargetFilePath(args);
-    if (!rawTarget || !active || active.record.status !== "planning") {
-      if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
-        markSessionTouched(repoRoot, sessionId);
+    if (active && active.record.status === "planning") {
+      if (!rawTarget) return { decision: "allow" };
+      const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
+      if (!isPathInside(repoRoot, absTarget)) {
+        return { decision: "allow" };
       }
-      return { decision: "allow" };
-    }
 
-    const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
-    if (!isPathInside(repoRoot, absTarget)) {
-      return { decision: "allow" };
-    }
+      const taskAbs = path.resolve(repoRoot, active.relDir);
+      const runtimeAbs = path.resolve(repoRoot, DIR_TRELLIS, DIR_RUNTIME);
 
-    const taskAbs = path.resolve(repoRoot, active.relDir);
-    const runtimeAbs = path.resolve(repoRoot, DIR_TRELLIS, DIR_RUNTIME);
-
-    if (isPathInside(taskAbs, absTarget) || isPathInside(runtimeAbs, absTarget)) {
-      const rel = relPosix(repoRoot, absTarget);
-      if (rel && equalsRelPath(rel, path.posix.join(active.relDir, "plan.md"))) {
-        sess.planWrittenTurn = sess.turnSeq;
-        writeSessionState(repoRoot, sess);
+      if (isPathInside(taskAbs, absTarget) || isPathInside(runtimeAbs, absTarget)) {
+        const rel = relPosix(repoRoot, absTarget);
+        if (rel && equalsRelPath(rel, path.posix.join(active.relDir, "plan.md"))) {
+          sess.planWrittenTurn = sess.turnSeq;
+          writeSessionState(repoRoot, sess);
+        }
+        return { decision: "allow" };
       }
-      return { decision: "allow" };
+
+      const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
+      return {
+        decision: "deny",
+        reason:
+          `[tlx planning gate] Task "${active.record.slug}" is in planning phase; editing "${rel}" is blocked. ` +
+          `Only "${active.relDir}/**" may be edited during planning. Present plan.md to the user and run \`tlx task start ${active.record.slug}\` after explicit approval in the next turn.`,
+      };
     }
 
-    const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
-    return {
-      decision: "deny",
-      reason:
-        `[tlx planning gate] Task "${active.record.slug}" is in planning phase; editing "${rel}" is blocked. ` +
-        `Only "${active.relDir}/**" may be edited during planning. Present plan.md to the user and run \`tlx task start ${active.record.slug}\` after explicit approval in the next turn.`,
-    };
+    if (coldStartLocked && isRepoCodeFileTarget(repoRoot, rawTarget, baseCwd)) {
+      const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+      const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
+      return {
+        decision: "deny",
+        reason: buildColdStartDenyReason(repoRoot, `"${rel}"`),
+      };
+    }
+
+    if (isRepoCodeFileTarget(repoRoot, rawTarget, baseCwd)) {
+      markSessionTouched(repoRoot, sessionId);
+    }
+    return { decision: "allow" };
   }
 
-  // Case 3: Shell command tool -> anti-same-turn self-approval check (no --force bypass!) + TLX_SESSION_ID bridge
-  if (toolName.includes("command") || toolName.includes("bash")) {
+  // Case 3: Shell command tool -> anti-same-turn self-approval check + cold-start obvious write guard + TLX_SESSION_ID bridge
+  if (isCommandTool) {
     const extracted = extractCommandLine(args);
     if (!extracted) return { decision: "allow" };
     const { key, cmd } = extracted;
@@ -760,8 +1005,18 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
       }
     }
 
+    if (coldStartLocked) {
+      const shellWriteHit = detectObviousShellFileWrite(cmd, repoRoot, baseCwd);
+      if (shellWriteHit) {
+        return {
+          decision: "deny",
+          reason: buildColdStartDenyReason(repoRoot, `shell command (${shellWriteHit})`),
+        };
+      }
+    }
+
     // Track worktree/branch merges or patch applies as repo-code touches for Stop gate fast-path
-    if (/\bgit\s+(merge|cherry-pick|apply)\b/.test(cmd)) {
+    if (isGitMutationCommand(cmd)) {
       markSessionTouched(repoRoot, sessionId);
     }
 

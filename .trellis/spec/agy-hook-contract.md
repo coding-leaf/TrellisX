@@ -20,6 +20,11 @@ covers:
 ## 注入去重、闸门与 Shell 桥接
 - 轮次指纹从 `transcript.jsonl` 尾部 64 KB 块逆向取最新 `USER_INPUT` `step_index`（退回 `lastUserInput` 哈希）；同轮同状态去重不重复注入。
 - 未绑定会话若仓内存在活跃任务，仅每会话注入 1 次 1 行 `tlx task use` 轻提示（`unboundHintShown`），不加锁。
+- **冷启动跨轮门（Cold-Start Turn Gate）**：默认启用（`TLX_COLD_START_GATE=0|false|off` 可关闭）。当会话无活跃任务且 `turnSeq <= freeCycleStartTurn` 时进入首轮只读对齐窗口：
+  - 主会话与继承父锁的各级子代理/Swarm 均禁止写入仓内非 `.trellis/` 文件（放行 `.trellis/**` 与仓外路径），禁止在冷启动锁定期开启 `workspace: "share" | "branch"` 独立写工作区 Swarm，且被拒写入不传播 `touched` 标记；
+  - 对高置信度终端就地写命令（`sed -i`、`perl -i`、`patch`、`git apply|merge|cherry-pick|revert`、PowerShell 写文件 cmdlet、`tee` 写仓内源码、内联脚本写文件、非 `/dev/null` 且非 `.trellis/` 的输出重定向）返回 `deny`，同时放行只读检索命令、`tlx` 命令与 `2>&1` 等 fd 重定向；
+  - 拒信明禁命令行/脚本绕过，且当仓内存在 `building` 任务时列出 slug 提示直接 `tlx task use <slug>` 自解锁；
+  - 用户输入以 `!go` 开头时在 `PreInvocation` 中将 `freeCycleStartTurn` 压至 `turnSeq - 1` 当轮直通（不影响已有 `planning` 任务的写锁）。
 - `tlx task start` 的 slug 解析与 CLI 共享 `parseFlags`（跳过前置 flag）；同轮自批拦截（含单条复合命令串联 `tlx task create` 与 `tlx task start`）不可被 `--force` 绕过；POSIX 桥接必须使用 `export TLX_SESSION_ID='...'; <cmd>` 以兼容复合命令。
 
 ## Stop Hook 收尾门禁（O(1) 快路径 + 去重）

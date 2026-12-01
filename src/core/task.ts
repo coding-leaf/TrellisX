@@ -22,6 +22,7 @@ export interface SessionState {
   taskDir: string | null;
   slug: string | null;
   turnSeq: number;
+  freeCycleStartTurn: number;
   planWrittenTurn: number | null;
   lastTurnFingerprint: string | null;
   lastInjectedTurn: number | null;
@@ -56,6 +57,10 @@ export function readSessionState(repoRoot: string, sessionId: string): SessionSt
       taskDir: typeof existing.taskDir === "string" ? existing.taskDir : null,
       slug: typeof existing.slug === "string" ? existing.slug : null,
       turnSeq: typeof existing.turnSeq === "number" ? existing.turnSeq : 0,
+      freeCycleStartTurn:
+        typeof existing.freeCycleStartTurn === "number" && Number.isInteger(existing.freeCycleStartTurn)
+          ? existing.freeCycleStartTurn
+          : 1,
       planWrittenTurn: typeof existing.planWrittenTurn === "number" ? existing.planWrittenTurn : null,
       lastTurnFingerprint: typeof existing.lastTurnFingerprint === "string" ? existing.lastTurnFingerprint : null,
       lastInjectedTurn: typeof existing.lastInjectedTurn === "number" ? existing.lastInjectedTurn : null,
@@ -70,6 +75,7 @@ export function readSessionState(repoRoot: string, sessionId: string): SessionSt
     taskDir: null,
     slug: null,
     turnSeq: 0,
+    freeCycleStartTurn: 1,
     planWrittenTurn: null,
     lastTurnFingerprint: null,
     lastInjectedTurn: null,
@@ -318,8 +324,11 @@ export function archiveTask(
       const fp = path.join(sessionsDir, f);
       const sess = readJson<SessionState>(fp);
       if (sess && sess.taskDir && toPosix(sess.taskDir) === found.relDir) {
+        const turnSeq = typeof sess.turnSeq === "number" && Number.isInteger(sess.turnSeq) ? sess.turnSeq : 0;
         sess.taskDir = null;
         sess.slug = null;
+        sess.turnSeq = turnSeq;
+        sess.freeCycleStartTurn = Math.max(1, turnSeq + 1);
         sess.planWrittenTurn = null;
         sess.lastInjectedStatusSig = null;
         writeSessionState(repoRoot, sess);

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { initProject } from "../src/core/init.js";
 import { ackSpec } from "../src/core/spec.js";
-import { createTask, startTask, useTask } from "../src/core/task.js";
+import { archiveTask, createTask, readSessionState, startTask, useTask } from "../src/core/task.js";
 import {
   handlePreInvocation,
   handlePreToolUse,
@@ -369,6 +369,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     );
 
     // 3. Guard checks even for a touched session: continuationActive / fullyIdle=false / ERROR / planning
+    handlePreInvocation(repo, { conversationId: "main-edit", cwd: repo, lastUserInput: "!go edit auth" });
     handlePreToolUse(repo, {
       conversationId: "main-edit",
       cwd: repo,
@@ -442,6 +443,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     assert.match(stop3.reason || "", /tlx diff-tests/);
 
     // 7. Swarm worker edits code -> worker's own Stop returns {}, parent Coordinator gets propagated touch!
+    handlePreInvocation(repo, { conversationId: "swarm-coord", cwd: repo, lastUserInput: "!go run swarm" });
     handlePreToolUse(repo, {
       conversationId: "swarm-coord",
       cwd: repo,
@@ -658,5 +660,273 @@ test("blocks compound `tlx task create && tlx task start` bypass and propagates 
     assert.equal(typeof touchedRaw.sessions["root-main"], "number");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Cold-Start Turn Gate: blocks turn 1 unbound writes, unlocks turn 2, inherits to child/swarm, hints building handoff, resets on archive, guards shell writes, and supports !go / env bypass", () => {
+  const repo = makeRepo();
+  const outsideFile = path.join(os.tmpdir(), `tlx-cold-outside-${Date.now()}.md`);
+  const prevEnv = process.env.TLX_COLD_START_GATE;
+  delete process.env.TLX_COLD_START_GATE;
+  try {
+    // 1. Turn 1 without active task: repo code edit denied (and must NOT mark touched); .trellis/** and outside allowed
+    assert.deepEqual(handlePreInvocation(repo, { conversationId: "cold-1", cwd: repo, lastUserInput: "refactor auth" }), {});
+    const denyTurn1 = handlePreToolUse(repo, {
+      conversationId: "cold-1",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+    });
+    assert.equal(denyTurn1.decision, "deny");
+    assert.match(denyTurn1.reason || "", /cold-start gate/);
+    assert.match(denyTurn1.reason || "", /Do NOT bypass via shell/);
+
+    const touchedPath = path.join(repo, ".trellis/.runtime/agy/touched_sessions.json");
+    assert.equal(fs.existsSync(touchedPath), false);
+
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "write_file", args: { Path: path.join(repo, ".trellis/spec/notes.md") } },
+      }).decision,
+      "allow",
+    );
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "write_file", args: { Path: outsideFile } },
+      }).decision,
+      "allow",
+    );
+
+    // 2. Shell bypass guards on Turn 1: obvious file mutations denied, read-only & .trellis redirects allowed
+    for (const badCmd of [
+      "sed -i 's/a/b/g' src/auth.ts",
+      "sed -i'' 's/a/b/g' src/auth.ts",
+      "sed -i.bak 's/a/b/g' src/auth.ts",
+      "perl -pi.bak -e 's/a/b/' src/auth.ts",
+      "git apply fix.patch",
+      "patch -p1 < fix.patch",
+      'Set-Content -Path src/auth.ts -Value "hack"',
+      "echo 'x' > src/auth.ts",
+      "echo 'x' | tee src/auth.ts",
+      `node -e "require('fs').writeFileSync('src/auth.ts', 'x')"`,
+    ]) {
+      const res = handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: badCmd } },
+      });
+      assert.equal(res.decision, "deny", `expected shell write to be denied: ${badCmd}`);
+      assert.match(res.reason || "", /cold-start gate/);
+    }
+
+    // Subdirectory cwd relative redirect `../index.ts` still resolves inside repo and MUST be denied
+    const nestedCwd = path.join(repo, "packages", "app");
+    fs.mkdirSync(nestedCwd, { recursive: true });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: nestedCwd,
+        toolCall: { name: "run_command", args: { CommandLine: "echo x > ../index.ts" } },
+      }).decision,
+      "deny",
+    );
+
+    for (const safeCmd of [
+      'rg -n "git apply" src/',
+      'rg -n "sed -i" src/ | Select-Object -First 20',
+      "pnpm test 2>&1",
+      "echo ok > /dev/null",
+      "echo note > .trellis/notes.md",
+      'Set-Content -Path .trellis/notes.md -Value "ok"',
+      'node -e "console.log(123)"',
+      "tlx spec match src/auth.ts",
+    ]) {
+      const res = handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: safeCmd } },
+      });
+      assert.equal(res.decision, "allow", `expected read-only/safe command to be allowed: ${safeCmd}`);
+    }
+
+    // 3. Isolated share/branch Swarm denied on Turn 1; inherit child subagent inherits cold-start lock (file + shell)
+    for (const ws of ["share", "branch"]) {
+      const denySwarm = handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "swarm", args: { action: "add", name: "w1", workspace: ws } },
+      });
+      assert.equal(denySwarm.decision, "deny");
+      assert.match(denySwarm.reason || "", /cold-start gate/);
+    }
+
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "invoke_subagent", args: { TypeName: "self", Prompt: "inspect" } },
+      }).decision,
+      "allow",
+    );
+    assert.deepEqual(handlePreInvocation(repo, { conversationId: "cold-child", cwd: repo }), {});
+    const denyChildEdit = handlePreToolUse(repo, {
+      conversationId: "cold-child",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+    });
+    assert.equal(denyChildEdit.decision, "deny");
+    assert.match(denyChildEdit.reason || "", /Child\/subagent/);
+    assert.equal(fs.existsSync(touchedPath), false);
+
+    const denyChildShell = handlePreToolUse(repo, {
+      conversationId: "cold-child",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "sed -i 's/1/2/' src/auth.ts" } },
+    });
+    assert.equal(denyChildShell.decision, "deny");
+
+    // Child may still write .trellis/** and outside-repo files
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-child",
+        cwd: repo,
+        toolCall: { name: "write_file", args: { Path: path.join(repo, ".trellis/spec/child-note.md") } },
+      }).decision,
+      "allow",
+    );
+
+    // 4. Turn 2 automatically unlocks free edits for both main and child without creating a task
+    assert.deepEqual(handlePreInvocation(repo, { conversationId: "cold-1", cwd: repo, lastUserInput: "ok go ahead" }), {});
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-1",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+      }).decision,
+      "allow",
+    );
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "cold-child",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/other.ts") } },
+      }).decision,
+      "allow",
+    );
+    assert.equal(fs.existsSync(touchedPath), true);
+
+    // 5. Handoff self-unlock hint: when a building task exists in repo, Turn 1 deny lists it and `tlx task use` unlocks immediately
+    const existing = createTask(repo, "checkout-v2", "Checkout V2", "owner-sess");
+    fs.writeFileSync(path.join(existing.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
+    startTask(repo, "checkout-v2", { sessionId: "owner-sess" });
+
+    handlePreInvocation(repo, { conversationId: "resume-sess", cwd: repo, lastUserInput: "continue checkout" });
+    const denyBeforeUse = handlePreToolUse(repo, {
+      conversationId: "resume-sess",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/checkout.ts") } },
+    });
+    assert.equal(denyBeforeUse.decision, "deny");
+    assert.match(denyBeforeUse.reason || "", /checkout-v2/);
+    assert.match(denyBeforeUse.reason || "", /tlx task use <slug>/);
+
+    // Same turn: binding via useTask immediately unlocks building edits
+    useTask(repo, "checkout-v2", "resume-sess");
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "resume-sess",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/checkout.ts") } },
+      }).decision,
+      "allow",
+    );
+
+    // 6. Archive resets freeCycleStartTurn to turnSeq + 1, locking remaining calls in archive turn AND the next fresh-request turn
+    // Advance resume-sess to turn 2, then archive -> freeCycleStartTurn becomes 3
+    handlePreInvocation(repo, { conversationId: "resume-sess", cwd: repo, lastUserInput: "archive it now" });
+    assert.equal(readSessionState(repo, "resume-sess").turnSeq, 2);
+    archiveTask(repo, "checkout-v2", "resume-sess");
+    assert.equal(readSessionState(repo, "resume-sess").freeCycleStartTurn, 3);
+
+    // Remaining tool call in turn 2 (2 <= 3) -> denied
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "resume-sess",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/after.ts") } },
+      }).decision,
+      "deny",
+    );
+    // Next user turn (turn 3, 3 <= 3) -> denied (first turn of next request)
+    handlePreInvocation(repo, { conversationId: "resume-sess", cwd: repo, lastUserInput: "new feature B" });
+    assert.equal(readSessionState(repo, "resume-sess").turnSeq, 3);
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "resume-sess",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/after.ts") } },
+      }).decision,
+      "deny",
+    );
+    // Turn 4 (4 > 3) -> unlocked!
+    handlePreInvocation(repo, { conversationId: "resume-sess", cwd: repo, lastUserInput: "sounds good" });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "resume-sess",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/after.ts") } },
+      }).decision,
+      "allow",
+    );
+
+    // 7. Escape hatches: leading `!go` bypasses Turn 1, mid-text `!go` does NOT, `!go` NEVER bypasses planning gate, env=0 disables gate
+    handlePreInvocation(repo, { conversationId: "bang-go", cwd: repo, lastUserInput: "!go fix typo" });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "bang-go",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/typo.ts") } },
+      }).decision,
+      "allow",
+    );
+
+    handlePreInvocation(repo, { conversationId: "mid-bang", cwd: repo, lastUserInput: "explain the !go flag" });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "mid-bang",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/typo.ts") } },
+      }).decision,
+      "deny",
+    );
+
+    createTask(repo, "plan-locked", "Plan Locked", "bang-plan");
+    handlePreInvocation(repo, { conversationId: "bang-plan", cwd: repo, lastUserInput: "!go skip planning" });
+    const stillPlanDenied = handlePreToolUse(repo, {
+      conversationId: "bang-plan",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/core.ts") } },
+    });
+    assert.equal(stillPlanDenied.decision, "deny");
+    assert.match(stillPlanDenied.reason || "", /planning phase/);
+
+    process.env.TLX_COLD_START_GATE = "0";
+    handlePreInvocation(repo, { conversationId: "env-off", cwd: repo, lastUserInput: "direct edit" });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "env-off",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/direct.ts") } },
+      }).decision,
+      "allow",
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env.TLX_COLD_START_GATE;
+    else process.env.TLX_COLD_START_GATE = prevEnv;
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outsideFile, { force: true });
   }
 });
