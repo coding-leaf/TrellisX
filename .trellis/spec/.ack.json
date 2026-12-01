@@ -1,8 +1,8 @@
 {
   ".trellis/spec/agy-hook-contract.md": {
-    "specHash": "ac39998792354de26955eb26bc30c3de",
+    "specHash": "f866e19848c49879482306ae0f67a9ef",
     "files": {
-      "src/hooks/agy.ts": "9769da75f2e2a1a1409bd95b7bc892db"
+      "src/hooks/agy.ts": "813130fd1a6dc6fde7cbc7a28376a586"
     }
   },
   ".trellis/spec/spec-ack-contract.md": {

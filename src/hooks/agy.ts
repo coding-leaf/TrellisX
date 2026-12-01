@@ -623,12 +623,26 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace");
 
   if (isChildOrWorkerSession(repoRoot, data)) {
-    // Propagate repo-code writes from Swarm/subagent workers back to parent coordinator for Stop gate fast-path
     if (isFileWriteTool) {
       const rawTarget = extractTargetFilePath(args);
-      if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
-        const parentId = getChildParentId(repoRoot, convId);
-        if (parentId) {
+      const parentId = getChildParentId(repoRoot, convId);
+      if (parentId) {
+        const parentActive = resolveActiveTask(repoRoot, undefined, sanitizeSessionId(parentId));
+        if (parentActive && parentActive.record.status === "planning" && rawTarget) {
+          const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(repoRoot, rawTarget);
+          const researchAbs = path.resolve(repoRoot, parentActive.relDir, "research");
+          if (isPathInside(repoRoot, absTarget) && !isPathInside(researchAbs, absTarget)) {
+            const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
+            return {
+              decision: "deny",
+              reason:
+                `[tlx planning gate] Parent task "${parentActive.record.slug}" is in planning phase; child session editing "${rel}" is blocked. ` +
+                `Only "${parentActive.relDir}/research/**" may be written by subagents/workers during planning.`,
+            };
+          }
+        }
+        // Propagate repo-code writes from Swarm/subagent workers back to parent coordinator for Stop gate fast-path
+        if (isRepoCodeFileTarget(repoRoot, rawTarget)) {
           markSessionTouched(repoRoot, parentId);
         }
       }
@@ -810,7 +824,7 @@ export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
       .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
       .join("; ");
     parts.push(
-      `Stale Spec(s): ${staleList}. Sync affected Spec(s) if contracts/boundaries changed, or run \`tlx spec ack <spec>\` if no Spec update is needed.`,
+      `Stale Spec(s): ${staleList}. Run \`tlx spec check\` and sync affected Spec(s) if contracts/boundaries changed.`,
     );
   }
   if (riskyTests.length > 0) {

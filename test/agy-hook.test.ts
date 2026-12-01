@@ -405,7 +405,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
       {},
     );
 
-    // 4. First Stop on touched session catches stale Spec -> decision: "continue"
+    // 4. First Stop on touched session catches stale Spec -> decision: "continue" (must not induce rubber-stamp ack)
     const stop1 = handleStop(repo, {
       conversationId: "main-edit",
       cwd: repo,
@@ -415,6 +415,8 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     });
     assert.equal(stop1.decision, "continue");
     assert.match(stop1.reason || "", /\.trellis\/spec\/auth\.md/);
+    assert.match(stop1.reason || "", /tlx spec check/);
+    assert.doesNotMatch(stop1.reason || "", /tlx spec ack/);
 
     // 5. Same fingerprint on next user turn (continuationActive reset to false) MUST deduplicate -> {}
     const stop2 = handleStop(repo, {
@@ -522,6 +524,72 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
       }),
       {},
     );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outsideFile, { force: true });
+  }
+});
+
+test("Child/Swarm inherits parent planning lock (allows only research/**, no false touched) and unlocks in building", () => {
+  const repo = makeRepo();
+  const outsideFile = path.join(os.tmpdir(), `tlx-child-outside-${Date.now()}.md`);
+  try {
+    const created = createTask(repo, "perf-lock", "Perf Lock", "parent-plan");
+    // Parent spawns an inherit-workspace subagent during planning
+    handlePreToolUse(repo, {
+      conversationId: "parent-plan",
+      cwd: repo,
+      toolCall: { name: "invoke_subagent", args: { TypeName: "self", Prompt: "inspect" } },
+    });
+
+    // Child keeps PreInvocation token isolation ({})
+    assert.deepEqual(handlePreInvocation(repo, { conversationId: "child-plan", cwd: repo }), {});
+
+    // Child writing repo code or plan.md MUST be denied while parent is in planning
+    const denyCode = handlePreToolUse(repo, {
+      conversationId: "child-plan",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/core.ts") } },
+    });
+    assert.equal(denyCode.decision, "deny");
+    assert.match(denyCode.reason || "", /planning phase/);
+
+    const denyPlan = handlePreToolUse(repo, {
+      conversationId: "child-plan",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "plan.md") } },
+    });
+    assert.equal(denyPlan.decision, "deny");
+
+    // Denied child write must NOT mark parent session touched
+    const touchedPath = path.join(repo, ".trellis/.runtime/agy/touched_sessions.json");
+    assert.equal(fs.existsSync(touchedPath), false);
+
+    // Child writing active task research/** or outside-repo artifact IS allowed
+    const allowResearch = handlePreToolUse(repo, {
+      conversationId: "child-plan",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "research/notes.md") } },
+    });
+    assert.equal(allowResearch.decision, "allow");
+    const allowOutside = handlePreToolUse(repo, {
+      conversationId: "child-plan",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: outsideFile } },
+    });
+    assert.equal(allowOutside.decision, "allow");
+    assert.equal(fs.existsSync(touchedPath), false);
+
+    // Once parent moves to building, child repo-code writes are allowed AND propagate touched to parent
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
+    startTask(repo, "perf-lock", { sessionId: "parent-plan" });
+    const allowAfterStart = handlePreToolUse(repo, {
+      conversationId: "child-plan",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/core.ts") } },
+    });
+    assert.equal(allowAfterStart.decision, "allow");
+    assert.equal(fs.existsSync(touchedPath), true);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(outsideFile, { force: true });
