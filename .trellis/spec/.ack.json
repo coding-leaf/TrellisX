@@ -13,9 +13,9 @@
     }
   },
   ".trellis/spec/task-session-contract.md": {
-    "specHash": "1ef3ecddbf19fbcad8a94f3f7735c10c",
+    "specHash": "3bc981fe2d9b78c1db25531460c44cfa",
     "files": {
-      "src/core/task.ts": "cb90a6940313b43d2c64c4fc3eae385d"
+      "src/core/task.ts": "5033542bcd6e8a2c924b5cc4d09ab1f3"
     }
   }
 }

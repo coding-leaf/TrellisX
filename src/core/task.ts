@@ -224,8 +224,30 @@ export function useTask(
 export function isPlanPlaceholderUntouched(taskAbsDir: string): boolean {
   const planPath = path.join(taskAbsDir, "plan.md");
   if (!fs.existsSync(planPath)) return true;
-  const content = fs.readFileSync(planPath, "utf8");
-  return content.includes(PLAN_PLACEHOLDER_MARKER);
+  const lines = fs.readFileSync(planPath, "utf8").split(/\r?\n/);
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        continue;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (!fenceChar && trimmed === PLAN_PLACEHOLDER_MARKER) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function startTask(

@@ -121,3 +121,42 @@ test("paths handles ..foo.ts inside repo without false escape, and CLI parses --
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("placeholder gate only blocks standalone non-fenced marker lines, ignoring inline or fenced code references", () => {
+  const repo = makeTempRepo(false);
+  try {
+    const created = createTask(repo, "placeholder-check", "Placeholder check", "sess-p");
+
+    // Standalone marker with spaces / CRLF still blocks
+    fs.writeFileSync(
+      path.join(created.absDir, "plan.md"),
+      "# Plan\r\n\r\n  <!-- tlx:template-placeholder -->  \r\n",
+      "utf8",
+    );
+    assert.throws(() => startTask(repo, "placeholder-check", { sessionId: "sess-p" }), /template placeholder/);
+
+    // Inline backtick & fenced code block references must NOT block
+    fs.writeFileSync(
+      path.join(created.absDir, "plan.md"),
+      [
+        "# Plan",
+        "",
+        "- Preserve `<!-- tlx:template-placeholder -->` in template output.",
+        "",
+        "```markdown",
+        "<!-- tlx:template-placeholder -->",
+        "```",
+        "",
+        "~~~md",
+        "<!-- tlx:template-placeholder -->",
+        "~~~",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const started = startTask(repo, "placeholder-check", { sessionId: "sess-p" });
+    assert.equal(started.record.status, "building");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
