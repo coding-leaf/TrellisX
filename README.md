@@ -4,11 +4,11 @@
 
 ## 快速开始
 
-```powershell
-# 1. 在本仓库构建并链接全局 tlx 命令
-cd d:\code\Workspace\TrellisX
-pnpm install
-pnpm run build
+```bash
+# 1. 克隆构建并链接全局 tlx 命令（需 Node.js >= 20；无 pnpm 可改用 npm install && npm run build）
+git clone https://github.com/coding-leaf/TrellisX.git
+cd TrellisX
+pnpm install && pnpm run build
 npm link
 
 # 2. 进入任意业务项目初始化
@@ -31,7 +31,7 @@ tlx init
 | `tlx spec ack <spec>` | 记录该 Spec 与覆盖文件的归一化内容指纹到 `.trellis/spec/.ack.json`（提交前即可 ack，连同业务代码一笔提交） |
 | `tlx diff-tests [--base ref]` | 确定性扫描 `git diff`（默认从任务 `baseCommit` 起）中被修改或删除的已有测试断言与整文件删除 |
 | `tlx skill sync` | 将 `.trellis/skills/*` 安全投影到 `.agents/skills/`（仅更新/清理带 `.tlx-managed` 标记的目录，保护同名手工 Skill） |
-| `tlx hook <pre-invocation\|pre-tool-use>` | Antigravity Hook 引擎：无任务 0 注入、未绑定仓内有任务时每会话 1 行轻提示、有任务去重 1~2 行状态、planning 白名单、防同轮自批、子代理/Swarm 精准识别 |
+| `tlx hook <pre-invocation\|pre-tool-use\|stop>` | Antigravity Hook 引擎：无任务 0 注入、未绑定会话 1 行轻提示、有任务去重 1~2 行状态、planning 白名单（含多级子代理继承）、防同轮自批、O(1) Stop 收尾门禁 |
 
 ## 工程边界与迁移注意
 

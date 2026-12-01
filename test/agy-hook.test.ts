@@ -595,3 +595,68 @@ test("Child/Swarm inherits parent planning lock (allows only research/**, no fal
     fs.rmSync(outsideFile, { force: true });
   }
 });
+
+test("blocks compound `tlx task create && tlx task start` bypass and propagates root parentId across nested Swarm spawns", () => {
+  const repo = makeRepo();
+  try {
+    // 1. Compound create + overwrite plan + start in a single shell call must be denied before execution
+    const denyCompound = handlePreToolUse(repo, {
+      conversationId: "main-compound",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "tlx task create fast-bypass && echo '# Plan' > plan.md && tlx task start fast-bypass" },
+      },
+    });
+    assert.equal(denyCompound.decision, "deny");
+    assert.match(denyCompound.reason || "", /Cannot chain `tlx task create` and `tlx task start`/);
+
+    // 2. Nested spawn: root main session (planning) -> coordinator child -> grandchild worker
+    const created = createTask(repo, "nested-swarm", "Nested Swarm", "root-main");
+    handlePreToolUse(repo, {
+      conversationId: "root-main",
+      cwd: repo,
+      toolCall: { name: "swarm", args: { action: "add", workspace: "inherit", n: 1 } },
+    });
+    // Coordinator claims first spawn window, then spawns 1 grandchild worker
+    assert.deepEqual(handlePreInvocation(repo, { conversationId: "swarm-coord", cwd: repo }), {});
+    handlePreToolUse(repo, {
+      conversationId: "swarm-coord",
+      cwd: repo,
+      toolCall: { name: "swarm", args: { action: "add", workspace: "inherit", tasks: [{ name: "w1" }] } },
+    });
+
+    // Grandchild worker claims second window and MUST inherit root-main's planning lock
+    const denyGrandchild = handlePreToolUse(repo, {
+      conversationId: "swarm-grandchild",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/index.ts") } },
+    });
+    assert.equal(denyGrandchild.decision, "deny");
+    assert.match(denyGrandchild.reason || "", /nested-swarm/);
+
+    // Grandchild CAN write research/** under root-main's task
+    const allowGrandchildResearch = handlePreToolUse(repo, {
+      conversationId: "swarm-grandchild",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "research/deep.md") } },
+    });
+    assert.equal(allowGrandchildResearch.decision, "allow");
+
+    // Once root-main enters building, grandchild repo write succeeds and marks root-main touched
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
+    startTask(repo, "nested-swarm", { sessionId: "root-main" });
+    const allowGrandchildCode = handlePreToolUse(repo, {
+      conversationId: "swarm-grandchild",
+      cwd: repo,
+      toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/index.ts") } },
+    });
+    assert.equal(allowGrandchildCode.decision, "allow");
+    const touchedRaw = JSON.parse(
+      fs.readFileSync(path.join(repo, ".trellis/.runtime/agy/touched_sessions.json"), "utf8"),
+    );
+    assert.equal(typeof touchedRaw.sessions["root-main"], "number");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

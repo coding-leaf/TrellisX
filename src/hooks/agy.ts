@@ -623,9 +623,9 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace");
 
   if (isChildOrWorkerSession(repoRoot, data)) {
+    const parentId = getChildParentId(repoRoot, convId);
     if (isFileWriteTool) {
       const rawTarget = extractTargetFilePath(args);
-      const parentId = getChildParentId(repoRoot, convId);
       if (parentId) {
         const parentActive = resolveActiveTask(repoRoot, undefined, sanitizeSessionId(parentId));
         if (parentActive && parentActive.record.status === "planning" && rawTarget) {
@@ -646,6 +646,19 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
           markSessionTouched(repoRoot, parentId);
         }
       }
+    } else if (toolName === "swarm" || toolName.endsWith("_swarm")) {
+      const action = String(args.action || "").trim().toLowerCase();
+      if (action === "add") {
+        const wsMode = String(args.workspace || "inherit").trim().toLowerCase();
+        if (wsMode === "inherit") {
+          let count = 1;
+          if (Array.isArray(args.tasks) && args.tasks.length > 0) count = args.tasks.length;
+          else if (typeof args.n === "number" && args.n > 1) count = args.n;
+          recordSpawnWindow(repoRoot, parentId || convId, count);
+        }
+      }
+    } else if (toolName === "invoke_subagent" || toolName.endsWith("_invoke_subagent")) {
+      recordSpawnWindow(repoRoot, parentId || convId, 1);
     }
     return { decision: "allow" };
   }
@@ -718,6 +731,14 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
 
     const startInfo = parseTlxTaskStartSlug(cmd);
     if (startInfo.isStart) {
+      if (/\btlx\s+task\s+create\b/.test(cmd)) {
+        return {
+          decision: "deny",
+          reason:
+            "[tlx plan gate] Cannot chain `tlx task create` and `tlx task start` in the same command. " +
+            "Fill in plan.md, present it to the user, and wait for explicit approval in the next user turn.",
+        };
+      }
       const targetTask = resolveActiveTask(repoRoot, startInfo.slug, sessionId) ?? active;
       if (targetTask && targetTask.record.status === "planning") {
         if (isPlanPlaceholderUntouched(targetTask.absDir)) {
