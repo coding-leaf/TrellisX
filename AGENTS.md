@@ -13,7 +13,7 @@
 
 - 运行时保持 **零外部依赖**（`package.json` `dependencies` 留空，仅使用 Node 内置模块），保证 Hook 冷启动速度。
 - 本机通过 `npm link` 将全局 `tlx` 链接到 `dist/cli.js`；修改 `src/` 后必须跑 `pnpm run build` 才会更新全局 `tlx`。
-- 修改 `.agent/hooks.json` 的 `AGY_PRE_TOOL_USE_MATCHER` 或 `src/hooks/agy.ts` 工具名分支时，必须保证胶水集成测试 `test/agy-hook.test.ts` 通过。
+- 修改 `.agents/hooks.json`（或老仓 `.agent/hooks.json`）的 `AGY_PRE_TOOL_USE_MATCHER` 或 `src/hooks/agy.ts` 工具名分支时，必须保证胶水集成测试 `test/agy-hook.test.ts` 通过。
 
 ## 协同约定
 

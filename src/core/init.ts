@@ -9,14 +9,12 @@ import {
   TEMPLATE_WORKFLOW_MD,
 } from "../templates/content.js";
 import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
-import { syncSkills } from "./skill-sync.js";
 
 export interface InitResult {
   created: string[];
   skipped: string[];
   warnings: string[];
-  syncedSkills: string[];
-  skippedManualSkills: string[];
+  hooksPath: string;
 }
 
 function writeIfMissingOrForce(
@@ -67,7 +65,7 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
   for (const [skillName, skillBody] of Object.entries(CORE_SKILLS)) {
     writeIfMissingOrForce(
       repoRoot,
-      `${DIR_TRELLIS}/skills/${skillName}/SKILL.md`,
+      `.agents/skills/${skillName}/SKILL.md`,
       skillBody,
       force,
       created,
@@ -75,9 +73,24 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
     );
   }
 
-  // Merge `.agent/hooks.json` without clobbering unrelated user hooks; warn explicitly on malformed JSON
-  const hooksRel = ".agent/hooks.json";
-  const hooksAbs = path.join(repoRoot, hooksRel);
+  // Default to plural `.agents/hooks.json`; for legacy repos that only have `.agent/hooks.json`,
+  // merge in-place to avoid registering duplicate hooks.
+  const pluralHooksRel = ".agents/hooks.json";
+  const legacyHooksRel = ".agent/hooks.json";
+  const pluralHooksAbs = path.join(repoRoot, pluralHooksRel);
+  const legacyHooksAbs = path.join(repoRoot, legacyHooksRel);
+  const hasPluralHooks = fs.existsSync(pluralHooksAbs);
+  const hasLegacyHooks = fs.existsSync(legacyHooksAbs);
+
+  const hooksRel = !hasPluralHooks && hasLegacyHooks ? legacyHooksRel : pluralHooksRel;
+  const hooksAbs = hooksRel === legacyHooksRel ? legacyHooksAbs : pluralHooksAbs;
+  if (hasPluralHooks && hasLegacyHooks) {
+    warnings.push(
+      `Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`,
+    );
+  }
+
+  // Merge hooks.json without clobbering unrelated user hooks; warn explicitly on malformed JSON
   const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as Record<string, unknown>;
   if (fs.existsSync(hooksAbs)) {
     const existing = readJson<Record<string, unknown>>(hooksAbs);
@@ -104,18 +117,10 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
     created.push(hooksRel);
   }
 
-  const sync = syncSkills(repoRoot);
-  if (sync.skippedManual.length > 0) {
-    warnings.push(
-      `Preserved manually installed skill(s) without .tlx-managed marker: ${sync.skippedManual.join(", ")}`,
-    );
-  }
-
   return {
     created,
     skipped,
     warnings,
-    syncedSkills: sync.syncedSkills,
-    skippedManualSkills: sync.skippedManual,
+    hooksPath: hooksRel,
   };
 }

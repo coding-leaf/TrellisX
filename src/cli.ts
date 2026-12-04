@@ -7,7 +7,6 @@ import { parseFlags } from "./core/flags.js";
 import { isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot } from "./core/paths.js";
-import { syncSkills } from "./core/skill-sync.js";
 import { ackSpec, checkSpecs, matchSpecs } from "./core/spec.js";
 import {
   archiveTask,
@@ -26,7 +25,7 @@ const HELP_TEXT = `TrellisX (tlx) — Lean AI-native coding harness (MVP-0)
 
 Usage:
   tlx init [--force]
-      Bootstrap .trellis/, AGENTS.md, 4 core skills, and AGY hooks.json
+      Bootstrap .trellis/, AGENTS.md, 4 core skills (.agents/skills/), and .agents/hooks.json
 
   tlx task create <slug> [--title "..."] [--session <id>]
       Create a new task in planning state with plan.md template
@@ -50,9 +49,6 @@ Usage:
 
   tlx diff-tests [--base <ref>] [--session <id>]
       Deterministic scan of modified/deleted existing test assertions in git diff
-
-  tlx skill sync
-      Project enabled .trellis/skills/* into .agents/skills/
 
   tlx hook <pre-invocation|pre-tool-use|stop>
       Antigravity hook runner (reads JSON from stdin, writes JSON to stdout)
@@ -129,12 +125,13 @@ function main(): void {
     console.log(`Initialized TrellisX in ${path.resolve(targetDir)}`);
     if (res.created.length > 0) console.log(`  Created/Updated: ${res.created.join(", ")}`);
     if (res.skipped.length > 0) console.log(`  Skipped (exists): ${res.skipped.join(", ")}`);
-    console.log(`  Synced skills (${res.syncedSkills.length}): ${res.syncedSkills.join(", ")}`);
     for (const w of res.warnings) {
       console.warn(`  Warning: ${w}`);
     }
-    if (res.created.includes(".agent/hooks.json")) {
-      console.log("  Note: .agent/hooks.json changed — open a new Agent session so the updated hooks take effect.");
+    if (res.created.includes(res.hooksPath)) {
+      console.log(
+        `  Note: ${res.hooksPath} changed — run /hooks to re-trust and open a new Agent session so the updated hooks take effect.`,
+      );
     }
     return;
   }
@@ -298,22 +295,6 @@ function main(): void {
       console.log(`  Added new test files: ${res.addedTestFiles.join(", ")}`);
     }
     return;
-  }
-
-  if (cmd === "skill") {
-    const sub = rest[0];
-    if (sub === "sync") {
-      const res = syncSkills(repoRoot);
-      console.log(`Synced ${res.syncedSkills.length} skill(s) to ${res.targets.join(", ")}: ${res.syncedSkills.join(", ")}`);
-      if (res.removedStale.length > 0) {
-        console.log(`Removed stale projections: ${res.removedStale.join(", ")}`);
-      }
-      if (res.skippedManual.length > 0) {
-        console.warn(`Warning: Preserved manual same-name skill(s): ${res.skippedManual.join(", ")}`);
-      }
-      return;
-    }
-    throw new Error(`Unknown skill subcommand "${sub || ""}". Expected: sync`);
   }
 
   throw new Error(`Unknown command "${cmd}". Run \`tlx --help\` for usage.`);

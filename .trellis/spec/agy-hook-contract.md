@@ -5,7 +5,7 @@ covers:
 # Antigravity Hook 协议与隔离契约
 
 ## 宿主契约与单源匹配
-- `.agent/hooks.json` 的 `PreToolUse.matcher` 由纯策略模块 `src/hooks/agy-guard.ts` 导出的 `AGY_PRE_TOOL_USE_MATCHER` 唯一定义（`src/templates/content.ts` 兼容 re-export），必须覆盖 `edit`、`write`、`replace`、`command`、`bash`、`swarm`、`subagent`。
+- `.agents/hooks.json`（老仓兼容 `.agent/hooks.json`）的 `PreToolUse.matcher` 由纯策略模块 `src/hooks/agy-guard.ts` 导出的 `AGY_PRE_TOOL_USE_MATCHER` 唯一定义（`src/templates/content.ts` 兼容 re-export），必须覆盖 `edit`、`write`、`replace`、`command`、`bash`、`swarm`、`subagent`。
 - 模块分层保持严格无环 DAG（`task.ts -> content.ts -> agy-guard.ts -> shell.ts`）：`agy-guard.ts` 严禁反向依赖 `src/core/task.ts`，动态任务快照由门面 `src/hooks/agy.ts` 注入。
 - 任何异常均 Fail-Open（`pre-invocation` 与 `stop` 返回 `{}`，`pre-tool-use` 返回 `{"decision":"allow"}`）。
 

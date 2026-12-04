@@ -3,7 +3,7 @@ import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix } from 
 import { analyzeShellWrite, isChainedTaskCreateAndStart, isGitMutationCommand, parseTlxTaskStartSlug } from "./shell.js";
 
 /**
- * Single source of truth for `.agent/hooks.json` PreToolUse matcher.
+ * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
  * Pure leaf policy module: MUST NOT import `task.ts`, `session.ts`, or `templates/content.ts`.
  */
 export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|command|bash|swarm|subagent).*";
