@@ -11,7 +11,7 @@ covers:
 
 ## 会话指针与 Handoff（`.trellis/.runtime/sessions/<sessionId>.json`）
 - `SessionState` 读写与显式状态转移收拢在 `src/core/session.ts`（`src/core/task.ts` 保持兼容 re-export），落盘仍维持单文件 `.trellis/.runtime/sessions/<sessionId>.json`。
-- 活跃任务按 `sessionId` 隔离；字段含 `taskDir`、`slug`、`turnSeq`、`freeCycleStartTurn`（默认 `1`，冷启动跨轮门锚点）、`planWrittenTurn`、`lastTurnFingerprint`、`lastInjectedTurn`、`lastInjectedStatusSig`、`unboundHintShown`。
+- 活跃任务按 `sessionId` 隔离；字段含 `taskDir`、`slug`、`turnSeq`、`freeCycleStartTurn`（默认 `1`，冷启动跨轮门锚点）、`planWrittenTurn`、`lastTurnFingerprint`、`lastInjectedTurn`、`lastInjectedStatusSig`、`unboundHintShown`；`advanceSessionTurn` 在首次无证据时置 `turnSeq=1` (`"init"`)，后续无新用户输入证据绝不自增，且同轮 `"init"` / `"input:<hash>"` 升级至 `"step:<N>"` 仅原地更新指纹（零新增持久化字段）。
 - `useTask()` 仅绑定当前会话到已有活跃任务：**禁止**改写 `task.json`（保留原 `status` 与 `startedAt`）；仅在切换到不同任务（含未绑定会话首次绑定）时才将 `planWrittenTurn` 清为 `null`，同会话重复 `use` 同一任务必须保留原 `planWrittenTurn` 防绕过。
 - `startTask()` / `tlx task start` 不提供 `--force` 绕过占位符闸门；`isPlanPlaceholderUntouched()` 仅匹配非围栏代码块内的独立整行 `PLAN_PLACEHOLDER_MARKER`，不误伤正文反引号或代码块示例引用。
 

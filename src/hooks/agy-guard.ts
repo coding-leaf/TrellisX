@@ -1,14 +1,21 @@
 import path from "node:path";
 import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix } from "../core/paths.js";
-import { analyzeShellWrite, isChainedTaskCreateAndStart, isGitMutationCommand, parseTlxTaskStartSlug } from "./shell.js";
+import {
+  analyzeShellWrite,
+  isChainedTaskCreateAndStart,
+  isGitMutationCommand,
+  matchSubagentForbiddenTaskCommand,
+  parseTlxTaskStartSlug,
+} from "./shell.js";
 
 /**
  * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
  * Pure leaf policy module: MUST NOT import `task.ts`, `session.ts`, or `templates/content.ts`.
  */
-export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|command|bash|swarm|subagent).*";
+export const AGY_PRE_TOOL_USE_MATCHER =
+  ".*(edit|write|replace|create|delete|patch|command|bash|swarm|subagent|run_workflow).*";
 
-export type AgyToolKind = "file-write" | "command" | "swarm" | "subagent" | "other";
+export type AgyToolKind = "file-write" | "command" | "swarm" | "subagent" | "workflow" | "other";
 
 export type WriteGuardMode = "cold-start" | "planning-main" | "planning-child";
 
@@ -61,7 +68,17 @@ export function classifyAgyTool(rawToolName: unknown): AgyToolKind {
   if (!toolName) return "other";
   if (toolName === "swarm" || toolName.endsWith("_swarm")) return "swarm";
   if (toolName === "invoke_subagent" || toolName.endsWith("_invoke_subagent")) return "subagent";
-  if (toolName.includes("write") || toolName.includes("edit") || toolName.includes("replace")) return "file-write";
+  if (toolName === "run_workflow" || toolName.endsWith("_run_workflow")) return "workflow";
+  if (
+    toolName.includes("write") ||
+    toolName.includes("edit") ||
+    toolName.includes("replace") ||
+    toolName.includes("create") ||
+    toolName.includes("delete") ||
+    toolName.includes("patch")
+  ) {
+    return "file-write";
+  }
   if (toolName.includes("command") || toolName.includes("bash")) return "command";
   return "other";
 }
@@ -175,6 +192,14 @@ export function evaluateFileWrite(params: {
 }): FileWriteEvalResult {
   const { repoRoot, baseCwd, rawTarget, guard } = params;
   if (!rawTarget) {
+    if (guard) {
+      return {
+        decision: "deny",
+        reason: buildWriteGuardDenyReason(guard, "unknown file target (missing path argument)", "editing"),
+        touchedRepoCode: false,
+        touchedPlanMd: false,
+      };
+    }
     return { decision: "allow", touchedRepoCode: false, touchedPlanMd: false };
   }
 
@@ -358,4 +383,27 @@ export function evaluateSpawn(params: {
     decision: "allow",
     openSpawnWindowCount: wsMode === "inherit" ? 1 : 0,
   };
+}
+
+export function evaluateWorkflow(guard: WriteGuard | null): { decision: "allow" | "deny"; reason?: string } {
+  if (guard) {
+    return {
+      decision: "deny",
+      reason: buildWriteGuardDenyReason(guard, "workflow script (run_workflow)", "executing"),
+    };
+  }
+  return { decision: "allow" };
+}
+
+export function evaluateSubagentTaskCommand(cmd: string): { decision: "allow" | "deny"; reason?: string } {
+  const sub = matchSubagentForbiddenTaskCommand(cmd);
+  if (sub) {
+    return {
+      decision: "deny",
+      reason:
+        `[tlx subagent gate] Subagent/worker sessions cannot run \`tlx task ${sub}\`. ` +
+        `Task lifecycle transitions (create/use/start/archive) must be executed by the main session.`,
+    };
+  }
+  return { decision: "allow" };
 }

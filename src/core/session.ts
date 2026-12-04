@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
@@ -90,17 +91,55 @@ export function isColdStartLocked(sess: Pick<SessionState, "turnSeq" | "freeCycl
   return sess.turnSeq <= sess.freeCycleStartTurn;
 }
 
+export function computeInputFingerprint(input: unknown): string | null {
+  const trimmed = typeof input === "string" ? input.trim() : "";
+  if (!trimmed) return null;
+  const digest = crypto.createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 16);
+  return `input:${digest}`;
+}
+
 /**
  * Advances turnSeq when a new turn fingerprint arrives and applies leading `!go` bypass.
+ * - Missing turn evidence (`fingerprint === null`) initializes turnSeq=1 ("init") once and never
+ *   increments on subsequent missing-evidence invocations.
+ * - Upgrades in-place without incrementing when a turn transitions from `"init"` or `"input:<hash>"`
+ *   to the same turn's `"step:<N>"` anchor (including Turn 1 `input:<hash> -> step:0`).
  * Mutates `sess` in place and returns whether any field changed.
  */
-export function advanceSessionTurn(sess: SessionState, fingerprint: string, lastUserInput?: unknown): boolean {
+export function advanceSessionTurn(
+  sess: SessionState,
+  fingerprint: string | null,
+  lastUserInput?: unknown,
+): boolean {
   let dirty = false;
-  if (fingerprint !== sess.lastTurnFingerprint) {
-    sess.turnSeq += 1;
-    sess.lastTurnFingerprint = fingerprint;
+  if (fingerprint === null) {
+    if (sess.turnSeq === 0) {
+      sess.turnSeq = 1;
+      sess.lastTurnFingerprint = "init";
+      dirty = true;
+    }
+  } else if (fingerprint !== sess.lastTurnFingerprint) {
+    const prev = sess.lastTurnFingerprint;
+    const sameTurnFromInit =
+      sess.turnSeq === 1 && prev === "init" && (fingerprint === "step:0" || fingerprint.startsWith("input:"));
+    const sameTurnFirstStep =
+      sess.turnSeq === 1 && Boolean(prev?.startsWith("input:")) && fingerprint === "step:0";
+    const curInputFp = computeInputFingerprint(lastUserInput);
+    const sameTurnInputToStep =
+      Boolean(prev?.startsWith("input:")) &&
+      fingerprint.startsWith("step:") &&
+      curInputFp !== null &&
+      curInputFp === prev;
+
+    if (sameTurnFromInit || sameTurnFirstStep || sameTurnInputToStep) {
+      sess.lastTurnFingerprint = fingerprint;
+    } else {
+      sess.turnSeq += 1;
+      sess.lastTurnFingerprint = fingerprint;
+    }
     dirty = true;
   }
+
   if (isColdStartBypassInput(lastUserInput) && sess.freeCycleStartTurn >= sess.turnSeq) {
     sess.freeCycleStartTurn = sess.turnSeq - 1;
     dirty = true;

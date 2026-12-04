@@ -8,6 +8,7 @@ import { initProject } from "../src/core/init.js";
 import {
   advanceSessionTurn,
   bindSessionToTask,
+  computeInputFingerprint,
   readSessionState,
   resetSessionsForArchivedTask,
 } from "../src/core/session.js";
@@ -393,6 +394,49 @@ test("Drift #2: child git apply/merge/cherry-pick/revert propagates touched to p
     });
     assert.equal(stopOut.decision, "continue");
     assert.match(stopOut.reason || "", /\.trellis\/spec\/auth\.md/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("agy-guard & session pure unit checks: extended tool classifier, repo hooks.json matcher sync, and fingerprint upgrade rules", () => {
+  assert.equal(classifyAgyTool("create_file"), "file-write");
+  assert.equal(classifyAgyTool("delete_file"), "file-write");
+  assert.equal(classifyAgyTool("apply_patch"), "file-write");
+  assert.equal(classifyAgyTool("run_workflow"), "workflow");
+  assert.equal(classifyAgyTool("default_api_run_workflow"), "workflow");
+
+  const repoHooks = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), ".agents/hooks.json"), "utf8"),
+  ) as { trellisx: { PreToolUse: Array<{ matcher: string }> } };
+  assert.equal(repoHooks.trellisx.PreToolUse[0]?.matcher, GUARD_MATCHER);
+
+  const repo = makeRepo();
+  try {
+    const s1 = readSessionState(repo, "fp-init");
+    assert.equal(advanceSessionTurn(s1, null), true);
+    assert.equal(s1.turnSeq, 1);
+    assert.equal(s1.lastTurnFingerprint, "init");
+    assert.equal(advanceSessionTurn(s1, null), false);
+    assert.equal(s1.turnSeq, 1);
+    assert.equal(advanceSessionTurn(s1, "step:0"), true);
+    assert.equal(s1.turnSeq, 1);
+    assert.equal(s1.lastTurnFingerprint, "step:0");
+    assert.equal(advanceSessionTurn(s1, "step:8", "next turn"), true);
+    assert.equal(s1.turnSeq, 2);
+
+    // Same-turn input->step upgrade on later turn when input hash matches, then real next turn advances
+    const s2 = readSessionState(repo, "fp-later");
+    advanceSessionTurn(s2, "step:0", "turn 1");
+    const t2Fp = computeInputFingerprint("turn 2");
+    assert.ok(t2Fp);
+    advanceSessionTurn(s2, t2Fp, "turn 2");
+    assert.equal(s2.turnSeq, 2);
+    advanceSessionTurn(s2, "step:6", "turn 2");
+    assert.equal(s2.turnSeq, 2);
+    assert.equal(s2.lastTurnFingerprint, "step:6");
+    advanceSessionTurn(s2, "step:10", "turn 3");
+    assert.equal(s2.turnSeq, 3);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

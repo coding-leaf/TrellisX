@@ -1,8 +1,7 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isEstablishedMainSession } from "../core/session.js";
+import { computeInputFingerprint, isEstablishedMainSession } from "../core/session.js";
 import { claimSpawnWindow, isKnownChildSession, recordChildSession, removeChildSession } from "./agy-runtime.js";
 
 const TAIL_READ_BYTES = 64 * 1024;
@@ -131,7 +130,7 @@ export function getLatestUserInputStep(transcriptPath: string): number | null {
   }
 }
 
-export function computeTurnFingerprint(data: TranscriptInput, fallbackNextSeq: number): string {
+export function computeTurnFingerprint(data: TranscriptInput): string | null {
   const tp = resolveTranscriptPath(data);
   if (tp) {
     const stepIdx = getLatestUserInputStep(tp);
@@ -139,12 +138,7 @@ export function computeTurnFingerprint(data: TranscriptInput, fallbackNextSeq: n
       return `step:${stepIdx}`;
     }
   }
-  const lastInput = typeof data.lastUserInput === "string" ? data.lastUserInput.trim() : "";
-  if (lastInput) {
-    const digest = crypto.createHash("sha256").update(lastInput, "utf8").digest("hex").slice(0, 16);
-    return `input:${digest}`;
-  }
-  return `seq:${fallbackNextSeq}`;
+  return computeInputFingerprint(data.lastUserInput);
 }
 
 export function hasSwarmWorkerPromptMarker(data: TranscriptInput): boolean {

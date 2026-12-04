@@ -234,6 +234,33 @@ export function isChainedTaskCreateAndStart(cmd: string): boolean {
   return /\btlx\s+task\s+create\b/.test(cmd);
 }
 
+const SUBAGENT_FORBIDDEN_TASK_SUB_RE = /^(create|use|start|archive)$/i;
+const CMD_WRAPPER_TOKEN_RE = /^(?:npx|pnpx|exec|sudo|command|env|\/c|-c)$/i;
+
+export function matchSubagentForbiddenTaskCommand(cmd: string): string | null {
+  for (const rawSeg of splitShellSegments(cmd)) {
+    const seg = stripLeadingEnvAssignments(rawSeg);
+    if (!seg) continue;
+    const tokens = tokenizeShellArgs(seg);
+    for (let i = 0; i + 2 < tokens.length; i += 1) {
+      const bin = tokens[i].toLowerCase();
+      const isTlxBin =
+        bin === "tlx" ||
+        bin === "tlx.cmd" ||
+        (/(?:^|[\\/])cli\.js$/i.test(bin) && i > 0 && /^node(?:\.exe)?$/i.test(tokens[i - 1]));
+      if (!isTlxBin || tokens[i + 1].toLowerCase() !== "task") continue;
+      const sub = tokens[i + 2].toLowerCase();
+      if (!SUBAGENT_FORBIDDEN_TASK_SUB_RE.test(sub)) continue;
+      if (bin === "tlx" || bin === "tlx.cmd") {
+        if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) return sub;
+      } else {
+        return sub;
+      }
+    }
+  }
+  return null;
+}
+
 export function shouldBridgeSessionCommand(cmd: string): boolean {
   return /\btlx\s+(task|spec|diff-tests)\b/.test(cmd) && !cmd.includes("TLX_SESSION_ID");
 }

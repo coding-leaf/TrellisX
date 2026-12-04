@@ -930,3 +930,223 @@ test("Cold-Start Turn Gate: blocks turn 1 unbound writes, unlocks turn 2, inheri
     fs.rmSync(outsideFile, { force: true });
   }
 });
+
+test("P0 regression: same-turn input->step:0 upgrade and missing-evidence invocations never double-increment turnSeq", () => {
+  const repo = makeRepo();
+  const prevEnv = process.env.TLX_COLD_START_GATE;
+  delete process.env.TLX_COLD_START_GATE;
+  try {
+    const transcriptFile = path.join(repo, ".trellis/.runtime/delayed-transcript.jsonl");
+
+    // 1. Invocation 1 on Turn 1 before transcript.jsonl flushes -> falls back to input:<hash>, turnSeq=1
+    handlePreInvocation(repo, {
+      conversationId: "race-conv",
+      cwd: repo,
+      lastUserInput: "refactor auth module",
+      transcriptPath: transcriptFile,
+    });
+    assert.equal(readSessionState(repo, "race-conv").turnSeq, 1);
+
+    // Same turn: transcript.jsonl flushes with step_index=0 -> MUST upgrade in-place without incrementing turnSeq!
+    fs.mkdirSync(path.dirname(transcriptFile), { recursive: true });
+    fs.writeFileSync(
+      transcriptFile,
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "refactor auth module" }) +
+        "\n",
+      "utf8",
+    );
+    handlePreInvocation(repo, {
+      conversationId: "race-conv",
+      cwd: repo,
+      lastUserInput: "refactor auth module",
+      transcriptPath: transcriptFile,
+    });
+    const afterUpgrade = readSessionState(repo, "race-conv");
+    assert.equal(afterUpgrade.turnSeq, 1);
+    assert.equal(afterUpgrade.lastTurnFingerprint, "step:0");
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "race-conv",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+      }).decision,
+      "deny",
+    );
+
+    // Next real user turn (step_index=5) MUST still advance turnSeq to 2 and unlock
+    fs.appendFileSync(
+      transcriptFile,
+      JSON.stringify({ step_index: 5, source: "USER_EXPLICIT", type: "USER_INPUT", content: "ok go ahead" }) + "\n",
+      "utf8",
+    );
+    handlePreInvocation(repo, {
+      conversationId: "race-conv",
+      cwd: repo,
+      lastUserInput: "ok go ahead",
+      transcriptPath: transcriptFile,
+    });
+    assert.equal(readSessionState(repo, "race-conv").turnSeq, 2);
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "race-conv",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+      }).decision,
+      "allow",
+    );
+
+    // 2. Missing both transcript and lastUserInput across repeated invocations MUST keep turnSeq=1 (no seq++ leak)
+    for (let i = 0; i < 5; i += 1) {
+      handlePreInvocation(repo, { conversationId: "no-evidence", cwd: repo });
+    }
+    assert.equal(readSessionState(repo, "no-evidence").turnSeq, 1);
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "no-evidence",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "src/auth.ts") } },
+      }).decision,
+      "deny",
+    );
+
+    // Planning same-turn self-approval MUST NOT be bypassed by missing-evidence PreInvocation loops
+    const created = createTask(repo, "no-ev-plan", "No Evidence Plan", "no-evidence");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nFilled.\n", "utf8");
+    handlePreToolUse(repo, {
+      conversationId: "no-evidence",
+      cwd: repo,
+      toolCall: { name: "write_file", args: { Path: path.join(created.absDir, "plan.md") } },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      handlePreInvocation(repo, { conversationId: "no-evidence", cwd: repo });
+    }
+    assert.equal(readSessionState(repo, "no-evidence").turnSeq, 1);
+    const denyStart = handlePreToolUse(repo, {
+      conversationId: "no-evidence",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "tlx task start no-ev-plan" } },
+    });
+    assert.equal(denyStart.decision, "deny");
+    assert.match(denyStart.reason || "", /same turn/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.TLX_COLD_START_GATE;
+    else process.env.TLX_COLD_START_GATE = prevEnv;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("P0 regression: matcher/classifier covers create/delete/patch/run_workflow, missing-path write denies while locked, and subagents cannot mutate tlx tasks", () => {
+  const repo = makeRepo();
+  const prevEnv = process.env.TLX_COLD_START_GATE;
+  delete process.env.TLX_COLD_START_GATE;
+  try {
+    // 1. Matcher in template & repo hooks.json covers new write/patch/workflow tools
+    const parsed = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as {
+      trellisx: { PreToolUse: Array<{ matcher: string }> };
+    };
+    const matcherRe = new RegExp(parsed.trellisx.PreToolUse[0].matcher, "i");
+    for (const toolName of ["create_file", "delete_file", "apply_patch", "patch_file", "run_workflow"]) {
+      assert.equal(matcherRe.test(toolName), true, `matcher must match ${toolName}`);
+    }
+
+    // 2. Cold-start blocks create_file/delete_file/apply_patch, missing-path write, and run_workflow
+    handlePreInvocation(repo, { conversationId: "guard-tools", cwd: repo, lastUserInput: "fix bug" });
+    for (const toolName of ["create_file", "delete_file", "apply_patch"]) {
+      const res = handlePreToolUse(repo, {
+        conversationId: "guard-tools",
+        cwd: repo,
+        toolCall: { name: toolName, args: { Path: path.join(repo, "src/app.ts") } },
+      });
+      assert.equal(res.decision, "deny", `${toolName} must be denied in cold-start`);
+    }
+
+    const denyMissingPath = handlePreToolUse(repo, {
+      conversationId: "guard-tools",
+      cwd: repo,
+      toolCall: { name: "apply_patch", args: { patch: "*** Update File: src/app.ts" } },
+    });
+    assert.equal(denyMissingPath.decision, "deny");
+    assert.match(denyMissingPath.reason || "", /missing path|cold-start/i);
+
+    const denyWorkflow = handlePreToolUse(repo, {
+      conversationId: "guard-tools",
+      cwd: repo,
+      toolCall: { name: "run_workflow", args: { Script: "print('hi')" } },
+    });
+    assert.equal(denyWorkflow.decision, "deny");
+    assert.match(denyWorkflow.reason || "", /cold-start|workflow/i);
+
+    // 3. Planning also blocks missing-path write & run_workflow; building unlocks both
+    const created = createTask(repo, "guard-tools-task", "Guard Tools", "guard-tools");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "guard-tools",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: {} },
+      }).decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "guard-tools",
+        cwd: repo,
+        toolCall: { name: "run_workflow", args: { Script: "print('hi')" } },
+      }).decision,
+      "deny",
+    );
+
+    startTask(repo, "guard-tools-task", { sessionId: "guard-tools" });
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "guard-tools",
+        cwd: repo,
+        toolCall: { name: "run_workflow", args: { Script: "print('ok')" } },
+      }).decision,
+      "allow",
+    );
+
+    // 4. Subagent / Swarm worker MUST be denied `tlx task create|use|start|archive` even in building, while read-only commands stay allowed
+    handlePreToolUse(repo, {
+      conversationId: "guard-tools",
+      cwd: repo,
+      toolCall: { name: "invoke_subagent", args: { TypeName: "self", Prompt: "help" } },
+    });
+    handlePreInvocation(repo, { conversationId: "sub-task-mut", cwd: repo });
+
+    for (const badCmd of [
+      "tlx task create sneak",
+      "tlx task use guard-tools-task",
+      "tlx task start guard-tools-task",
+      "tlx task archive guard-tools-task",
+      "npx tlx task start guard-tools-task",
+      "pnpm exec tlx task create sneak",
+    ]) {
+      const denied = handlePreToolUse(repo, {
+        conversationId: "sub-task-mut",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: badCmd } },
+      });
+      assert.equal(denied.decision, "deny", `subagent must be denied: ${badCmd}`);
+      assert.match(denied.reason || "", /subagent|worker/i);
+    }
+
+    for (const safeCmd of [
+      "tlx task list",
+      "tlx task current",
+      "tlx spec check",
+      'rg -n "tlx task create" src/',
+    ]) {
+      const allowed = handlePreToolUse(repo, {
+        conversationId: "sub-task-mut",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: safeCmd } },
+      });
+      assert.equal(allowed.decision, "allow", `subagent read-only command must be allowed: ${safeCmd}`);
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.TLX_COLD_START_GATE;
+    else process.env.TLX_COLD_START_GATE = prevEnv;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

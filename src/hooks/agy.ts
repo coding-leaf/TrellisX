@@ -21,6 +21,8 @@ import {
   evaluatePlanStartCommand,
   evaluateShellCommand,
   evaluateSpawn,
+  evaluateSubagentTaskCommand,
+  evaluateWorkflow,
   extractCommandLine,
   extractTargetFilePath,
   resolveWriteGuard,
@@ -121,7 +123,7 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
 
   const sessionId = sanitizeSessionId(data.conversationId || "default");
   const sess = readSessionState(repoRoot, sessionId);
-  const fingerprint = computeTurnFingerprint(data, sess.turnSeq + 1);
+  const fingerprint = computeTurnFingerprint(data);
   let dirty = advanceSessionTurn(sess, fingerprint, data.lastUserInput);
 
   const active = resolveActiveTask(repoRoot, undefined, sessionId);
@@ -230,6 +232,12 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     return { decision: "allow" };
   }
 
+  // Case 1b: `run_workflow` -> deny while any WriteGuard is active
+  if (toolKind === "workflow") {
+    const res = evaluateWorkflow(guard);
+    return res.decision === "deny" ? { decision: "deny", reason: res.reason } : { decision: "allow" };
+  }
+
   // Case 2: File edit / write / replace tools -> unified WriteGuard + planWrittenTurn + touched tracking
   if (toolKind === "file-write") {
     const rawTarget = extractTargetFilePath(args);
@@ -246,10 +254,17 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     return { decision: "allow" };
   }
 
-  // Case 3: Shell command tool -> unified WriteGuard + anti-same-turn plan start gate + touched + TLX_SESSION_ID bridge
+  // Case 3: Shell command tool -> subagent task-mutation guard + unified WriteGuard + anti-same-turn plan start gate + touched + TLX_SESSION_ID bridge
   const extracted = extractCommandLine(args);
   if (!extracted) return { decision: "allow" };
   const { key, cmd } = extracted;
+
+  if (isChild) {
+    const subTaskRes = evaluateSubagentTaskCommand(cmd);
+    if (subTaskRes.decision === "deny") {
+      return { decision: "deny", reason: subTaskRes.reason };
+    }
+  }
 
   const shellRes = evaluateShellCommand({ repoRoot, baseCwd, cmd, guard });
 
