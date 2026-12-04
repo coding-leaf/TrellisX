@@ -235,7 +235,7 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
       ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
         `Next: finish plan.md, present to user, wait for approval in next turn, then run \`tlx task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
       : `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
-        `Next: implement per plan.md -> read-only tlx-verify (delivery.md) -> commit & \`tlx task archive ${active.record.slug}\`.`;
+        `Next: implement per plan.md -> sync stale specs (\`tlx spec check\`) -> read-only tlx-verify (delivery.md) -> commit & \`tlx task archive ${active.record.slug}\`.`;
 
   return {
     injectSteps: [

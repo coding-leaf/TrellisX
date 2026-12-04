@@ -5,7 +5,7 @@
       "src/hooks/agy-guard.ts": "2628b430c62a2152959ac666084c0681",
       "src/hooks/agy-runtime.ts": "4ae4ec83d681abf2c74345bfbd68f88c",
       "src/hooks/agy-transcript.ts": "6c1e972cc7ae823af8b3b48007eb942b",
-      "src/hooks/agy.ts": "a321e07154dec5f64ca636448a6dee08",
+      "src/hooks/agy.ts": "5da1222191ded3d2c5a71325d1315407",
       "src/hooks/shell.ts": "7ec473903a29f81b5f1dd8438175b981"
     }
   },

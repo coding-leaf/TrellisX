@@ -22,15 +22,15 @@ flowchart LR
     U["新会话 / 归档后首轮"] --> G["冷启动只读门（第 2 轮解锁 / !go 直通）"]
     G -- "单文件轻量小改" --> Q["下轮直接修改 + 跑验收命令"]
     G -- "标准任务: tlx task create" --> P["planning: tlx-plan + spec match -> plan.md"]
-    P -- "下轮确认 + tlx task start" --> B["building: 按计划实现 -> 只读 tlx-verify"]
-    B -- "spec check / diff-tests" --> W["Wrap: 按需 sync-spec / distill -> archive"]
+    P -- "下轮确认 + tlx task start" --> B["building: 实现 -> sync-spec -> 只读 tlx-verify"]
+    B -- "验收通过 + 提交" --> W["Wrap: 按需 tlx-distill -> archive"]
     W --> A["archived（1 行索引 + 复位冷启动门）"]
 ```
 
 ### 4 个内置核心 Skill（`tlx init` 直写 `.agents/skills/`）
 - **`tlx-plan`**：先查代码并跑 `tlx spec match <paths...>` 召回契约；存在关键分歧时只抛 2–4 个带推荐项的决策点，禁止抢先落盘 `plan.md`。
-- **`tlx-verify`**：优先在独立只读上下文核查 `git diff`、`tlx diff-tests`、Proof 命令与相邻回归，输出含 0.1% 风险自白的 `delivery.md`。
-- **`tlx-sync-spec`**：手术刀式增量同步标脏 Spec；纯重构/注释/测试调整可直接 `tlx spec ack` 刷新指纹。
+- **`tlx-verify`**：优先在独立只读上下文核查 `git diff`、`tlx diff-tests`、`tlx spec check`、Proof 命令与相邻回归，输出含 0.1% 风险自白的 `delivery.md`。
+- **`tlx-sync-spec`**：在 Build 收尾（进 Verify 前）手术刀式增量同步标脏 Spec；纯重构/注释/测试调整可直接 `tlx spec ack` 刷新指纹。
 - **`tlx-distill`**：仅在重复踩坑或用户纠偏时触发，按四层优先级分流并“先减后增”。
 
 ### 运行期 Hook 闸门（Antigravity）
