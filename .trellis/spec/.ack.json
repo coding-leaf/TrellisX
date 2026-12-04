@@ -1,8 +1,12 @@
 {
   ".trellis/spec/agy-hook-contract.md": {
-    "specHash": "314f3bc8ec51a9248f47862c7f3ecc91",
+    "specHash": "434ead5f6f394be44eea6917de535496",
     "files": {
-      "src/hooks/agy.ts": "fee29f24d34e9a5e1b5da34d370bbbc6"
+      "src/hooks/agy-guard.ts": "19e0e115b1493a84b11ce211f551853c",
+      "src/hooks/agy-runtime.ts": "4ae4ec83d681abf2c74345bfbd68f88c",
+      "src/hooks/agy-transcript.ts": "ad5a64ad4c23e0191718ee8af1b8abbf",
+      "src/hooks/agy.ts": "594f64c6e754afba6fa62f679f54fb14",
+      "src/hooks/shell.ts": "52f79d0f38877fc26deee74b4ba11b5c"
     }
   },
   ".trellis/spec/spec-ack-contract.md": {
@@ -13,9 +17,10 @@
     }
   },
   ".trellis/spec/task-session-contract.md": {
-    "specHash": "3bc981fe2d9b78c1db25531460c44cfa",
+    "specHash": "6bd6ab6730ad027540485e7da11d40f1",
     "files": {
-      "src/core/task.ts": "5033542bcd6e8a2c924b5cc4d09ab1f3"
+      "src/core/session.ts": "8d30b4436a73a944ddebdf0f0a4b18e1",
+      "src/core/task.ts": "151254e6e6399291af8ae7a370802121"
     }
   }
 }

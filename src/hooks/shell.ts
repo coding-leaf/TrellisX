@@ -1,0 +1,250 @@
+import path from "node:path";
+import { parseFlags } from "../core/flags.js";
+
+export interface ShellWriteTarget {
+  rawTarget: string;
+  absTarget: string;
+  source: string;
+}
+
+export interface ShellWriteAnalysis {
+  explicitTargets: ShellWriteTarget[];
+  opaqueWriteReason: string | null;
+}
+
+const NULL_SINK_RE = /^(?:\/dev\/null|nul|\$null)$/i;
+const LEADING_ENV_ASSIGN_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/;
+
+function resolveTargetAbs(rawTarget: string, baseCwd: string): string {
+  return path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+}
+
+export function splitShellSegments(cmd: string): string[] {
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
+        cur += cmd[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n" || ch === ";") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "|") {
+      if (cmd[i + 1] === "|") i += 1;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && cmd[i + 1] === "&") {
+      i += 1;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+export function tokenizeShellArgs(segment: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(segment)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3]);
+  }
+  return tokens;
+}
+
+function stripLeadingEnvAssignments(rawSeg: string): string {
+  return rawSeg.replace(LEADING_ENV_ASSIGN_RE, "").trim();
+}
+
+function extractUnquotedRedirectTargets(seg: string): string[] {
+  const targets: string[] = [];
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < seg.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      let j = i + 1;
+      if (seg[j] === ">") {
+        j += 1;
+        i += 1;
+      }
+      if (seg[j] === "&") continue; // fd duplication like 2>&1, 1>&2
+      while (j < seg.length && /\s/.test(seg[j])) j += 1;
+      if (j >= seg.length) continue;
+
+      let target = "";
+      if (seg[j] === "'" || seg[j] === '"') {
+        const q = seg[j];
+        j += 1;
+        while (j < seg.length && seg[j] !== q) {
+          target += seg[j];
+          j += 1;
+        }
+      } else {
+        while (j < seg.length && !/[\s;&|<>]/.test(seg[j])) {
+          target += seg[j];
+          j += 1;
+        }
+      }
+      const norm = target.trim();
+      if (!norm || NULL_SINK_RE.test(norm)) continue;
+      targets.push(norm);
+    }
+  }
+  return targets;
+}
+
+/**
+ * Scans an entire (possibly compound) shell command and extracts ALL explicit file-write
+ * targets plus any opaque in-place write command (e.g. `sed -i`, `git apply`, inline script).
+ */
+export function analyzeShellWrite(cmd: string, baseCwd: string): ShellWriteAnalysis {
+  const explicitTargets: ShellWriteTarget[] = [];
+  let opaqueWriteReason: string | null = null;
+
+  for (const rawSeg of splitShellSegments(cmd)) {
+    for (const rawTarget of extractUnquotedRedirectTargets(rawSeg)) {
+      explicitTargets.push({
+        rawTarget,
+        absTarget: resolveTargetAbs(rawTarget, baseCwd),
+        source: "output redirect",
+      });
+    }
+
+    const seg = stripLeadingEnvAssignments(rawSeg);
+    if (!seg) continue;
+
+    if (!opaqueWriteReason) {
+      if (/^sed\b.*(?:\s-[a-zA-Z]*i[a-zA-Z]*(?:\s|$|=|['".])|\s--in-place\b)/i.test(seg)) {
+        opaqueWriteReason = "sed -i";
+      } else if (/^perl\b.*\s-[a-zA-Z]*i[a-zA-Z]*(?:\s|$|=|['".])/i.test(seg)) {
+        opaqueWriteReason = "perl -i";
+      } else if (/^patch\b/i.test(seg)) {
+        opaqueWriteReason = "patch";
+      } else {
+        const gitMut = seg.match(/^git\s+(apply|merge|cherry-pick|revert)\b/i);
+        if (gitMut) {
+          opaqueWriteReason = `git ${gitMut[1].toLowerCase()}`;
+        } else if (
+          /^(?:node|python|python3|py)\b/i.test(seg) &&
+          /\s(?:-[ec]|--eval)\b/i.test(seg) &&
+          /(?:\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bopen\s*\([^)]*['"][wa])/i.test(
+            seg,
+          )
+        ) {
+          opaqueWriteReason = "inline script file write";
+        }
+      }
+    }
+
+    const psWrite = seg.match(/^(set-content|add-content|out-file)\b/i);
+    if (psWrite) {
+      const tokens = tokenizeShellArgs(seg).slice(1);
+      let pathArg: string | undefined;
+      for (let i = 0; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (/^-(?:path|literalpath|filepath)$/i.test(tok) && tokens[i + 1]) {
+          pathArg = tokens[i + 1];
+          break;
+        }
+      }
+      if (!pathArg) {
+        pathArg = tokens.find((t) => !t.startsWith("-"));
+      }
+      if (!pathArg) {
+        opaqueWriteReason ??= psWrite[1];
+      } else if (!NULL_SINK_RE.test(pathArg)) {
+        explicitTargets.push({
+          rawTarget: pathArg,
+          absTarget: resolveTargetAbs(pathArg, baseCwd),
+          source: psWrite[1],
+        });
+      }
+    }
+
+    if (/^tee\b/i.test(seg)) {
+      const targets = tokenizeShellArgs(seg)
+        .slice(1)
+        .filter((t) => !t.startsWith("-") && !NULL_SINK_RE.test(t));
+      for (const t of targets) {
+        explicitTargets.push({
+          rawTarget: t,
+          absTarget: resolveTargetAbs(t, baseCwd),
+          source: "tee",
+        });
+      }
+    }
+  }
+
+  return { explicitTargets, opaqueWriteReason };
+}
+
+export function isGitMutationCommand(cmd: string): boolean {
+  for (const rawSeg of splitShellSegments(cmd)) {
+    const seg = stripLeadingEnvAssignments(rawSeg);
+    if (/^git\s+(?:merge|cherry-pick|apply|revert)\b/i.test(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseTlxTaskStartSlug(cmd: string): { isStart: boolean; slug?: string } {
+  const m = cmd.match(/\btlx\s+task\s+start\b(.*)$/s);
+  if (!m) return { isStart: false };
+  const tail = m[1].split(/&&|\|\||[;|\r\n]/)[0].trim();
+  if (!tail) return { isStart: true };
+  const { positional } = parseFlags(tokenizeShellArgs(tail));
+  return positional[0] ? { isStart: true, slug: positional[0] } : { isStart: true };
+}
+
+export function isChainedTaskCreateAndStart(cmd: string): boolean {
+  return /\btlx\s+task\s+create\b/.test(cmd);
+}
+
+export function shouldBridgeSessionCommand(cmd: string): boolean {
+  return /\btlx\s+(task|spec|diff-tests)\b/.test(cmd) && !cmd.includes("TLX_SESSION_ID");
+}
+
+export function rewriteSessionCommand(
+  cmd: string,
+  sessionId: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    return `$env:TLX_SESSION_ID='${sessionId}'; ${cmd}`;
+  }
+  return `export TLX_SESSION_ID='${sessionId}'; ${cmd}`;
+}

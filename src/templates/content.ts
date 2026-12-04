@@ -1,4 +1,6 @@
-export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|command|bash|swarm|subagent).*";
+import { AGY_PRE_TOOL_USE_MATCHER } from "../hooks/agy-guard.js";
+
+export { AGY_PRE_TOOL_USE_MATCHER };
 
 export const TEMPLATE_AGENTS_MD = `# <项目名称>
 

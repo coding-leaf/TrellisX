@@ -1,8 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getHeadCommit, isGitRepo } from "./git.js";
-import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
+import { DIR_TRELLIS, readJson, toPosix, writeJsonAtomic } from "./paths.js";
+import {
+  bindSessionToTask,
+  readSessionState,
+  resetSessionsForArchivedTask,
+  resolveSessionId,
+  sessionFilePath,
+  writeSessionState,
+  type SessionState,
+} from "./session.js";
 import { renderPlanTemplate } from "../templates/content.js";
+
+export { readSessionState, resolveSessionId, sessionFilePath, writeSessionState, type SessionState };
 
 export type TaskStatus = "planning" | "building" | "archived";
 
@@ -17,77 +28,12 @@ export interface TaskRecord {
   archivedAt?: string;
 }
 
-export interface SessionState {
-  sessionId: string;
-  taskDir: string | null;
-  slug: string | null;
-  turnSeq: number;
-  freeCycleStartTurn: number;
-  planWrittenTurn: number | null;
-  lastTurnFingerprint: string | null;
-  lastInjectedTurn: number | null;
-  lastInjectedStatusSig: string | null;
-  unboundHintShown: boolean;
-  updatedAt: string;
-}
-
 export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
-export function resolveSessionId(explicit?: string): string {
-  const raw = explicit || process.env.TLX_SESSION_ID || "default";
-  return sanitizeSessionId(raw);
-}
-
 export function tasksRootDir(repoRoot: string): string {
   return path.join(repoRoot, DIR_TRELLIS, "tasks");
-}
-
-export function sessionFilePath(repoRoot: string, sessionId: string): string {
-  return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);
-}
-
-export function readSessionState(repoRoot: string, sessionId: string): SessionState {
-  const sid = sanitizeSessionId(sessionId);
-  const existing = readJson<SessionState>(sessionFilePath(repoRoot, sid));
-  if (existing && typeof existing === "object") {
-    return {
-      sessionId: sid,
-      taskDir: typeof existing.taskDir === "string" ? existing.taskDir : null,
-      slug: typeof existing.slug === "string" ? existing.slug : null,
-      turnSeq: typeof existing.turnSeq === "number" ? existing.turnSeq : 0,
-      freeCycleStartTurn:
-        typeof existing.freeCycleStartTurn === "number" && Number.isInteger(existing.freeCycleStartTurn)
-          ? existing.freeCycleStartTurn
-          : 1,
-      planWrittenTurn: typeof existing.planWrittenTurn === "number" ? existing.planWrittenTurn : null,
-      lastTurnFingerprint: typeof existing.lastTurnFingerprint === "string" ? existing.lastTurnFingerprint : null,
-      lastInjectedTurn: typeof existing.lastInjectedTurn === "number" ? existing.lastInjectedTurn : null,
-      lastInjectedStatusSig:
-        typeof existing.lastInjectedStatusSig === "string" ? existing.lastInjectedStatusSig : null,
-      unboundHintShown: Boolean(existing.unboundHintShown),
-      updatedAt: typeof existing.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
-    };
-  }
-  return {
-    sessionId: sid,
-    taskDir: null,
-    slug: null,
-    turnSeq: 0,
-    freeCycleStartTurn: 1,
-    planWrittenTurn: null,
-    lastTurnFingerprint: null,
-    lastInjectedTurn: null,
-    lastInjectedStatusSig: null,
-    unboundHintShown: false,
-    updatedAt: new Date().toISOString(),
-  };
-}
-
-export function writeSessionState(repoRoot: string, state: SessionState): void {
-  state.updatedAt = new Date().toISOString();
-  writeJsonAtomic(sessionFilePath(repoRoot, state.sessionId), state);
 }
 
 function formatDatePrefix(d: Date = new Date()): string {
@@ -180,13 +126,7 @@ export function createTask(
   writeJsonAtomic(path.join(absDir, "task.json"), record);
   fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
 
-  const sid = resolveSessionId(sessionId);
-  const sess = readSessionState(repoRoot, sid);
-  sess.taskDir = relDir;
-  sess.slug = slug;
-  sess.planWrittenTurn = sess.turnSeq;
-  sess.lastInjectedStatusSig = null;
-  writeSessionState(repoRoot, sess);
+  bindSessionToTask(repoRoot, sessionId, relDir, slug, "create");
 
   return { relDir, absDir, record };
 }
@@ -207,16 +147,7 @@ export function useTask(
     throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`tlx task list\` to inspect.`);
   }
 
-  const sid = resolveSessionId(sessionId);
-  const sess = readSessionState(repoRoot, sid);
-  const switchingTask = toPosix(sess.taskDir || "") !== found.relDir;
-  sess.taskDir = found.relDir;
-  sess.slug = found.record.slug;
-  if (switchingTask) {
-    sess.planWrittenTurn = null;
-  }
-  sess.lastInjectedStatusSig = null;
-  writeSessionState(repoRoot, sess);
+  bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, "use");
 
   return found;
 }
@@ -276,12 +207,7 @@ export function startTask(
   }
   writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
 
-  const sid = resolveSessionId(options.sessionId);
-  const sess = readSessionState(repoRoot, sid);
-  sess.taskDir = found.relDir;
-  sess.slug = found.record.slug;
-  sess.lastInjectedStatusSig = null;
-  writeSessionState(repoRoot, sess);
+  bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, "start");
 
   return found;
 }
@@ -339,24 +265,7 @@ export function archiveTask(
   }
 
   // Clear any session pointers referencing the archived task
-  const sessionsDir = path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions");
-  if (fs.existsSync(sessionsDir)) {
-    for (const f of fs.readdirSync(sessionsDir)) {
-      if (!f.endsWith(".json")) continue;
-      const fp = path.join(sessionsDir, f);
-      const sess = readJson<SessionState>(fp);
-      if (sess && sess.taskDir && toPosix(sess.taskDir) === found.relDir) {
-        const turnSeq = typeof sess.turnSeq === "number" && Number.isInteger(sess.turnSeq) ? sess.turnSeq : 0;
-        sess.taskDir = null;
-        sess.slug = null;
-        sess.turnSeq = turnSeq;
-        sess.freeCycleStartTurn = Math.max(1, turnSeq + 1);
-        sess.planWrittenTurn = null;
-        sess.lastInjectedStatusSig = null;
-        writeSessionState(repoRoot, sess);
-      }
-    }
-  }
+  resetSessionsForArchivedTask(repoRoot, found.relDir);
 
   return {
     archivedRelDir: toPosix(path.relative(repoRoot, destAbs)),
