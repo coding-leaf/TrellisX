@@ -6,11 +6,14 @@ import { findRepoRoot, sanitizeSessionId } from "../core/paths.js";
 import {
   advanceSessionTurn,
   clearSessionStatusSig,
+  isColdStartBypassInput,
+  isColdStartGateEnabled,
   isColdStartLocked,
   markUnboundHintShown,
   readSessionState,
   recordPlanWritten,
   recordStatusInjection,
+  type SessionState,
   writeSessionState,
 } from "../core/session.js";
 import { checkSpecs } from "../core/spec.js";
@@ -35,7 +38,12 @@ import {
   recordSpawnWindow,
   recordStopFingerprint,
 } from "./agy-runtime.js";
-import { computeTurnFingerprint, isChildOrWorkerSession } from "./agy-transcript.js";
+import {
+  computeTurnFingerprint,
+  getLatestUserInputStep,
+  isChildOrWorkerSession,
+  resolveTranscriptPath,
+} from "./agy-transcript.js";
 import { rewriteSessionCommand, shouldBridgeSessionCommand } from "./shell.js";
 
 export { rewriteSessionCommand };
@@ -77,43 +85,100 @@ export interface StopOutput {
   reason?: string;
 }
 
+function normalizeRepoKey(root: string): string {
+  const resolved = path.resolve(root);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Resolves deduplicated `.trellis/` repository roots from workspace context
+ * (`data.cwd` -> `data.workspacePaths[]`, falling back to `process.cwd()` only when neither is provided).
+ */
+export function resolveWorkspaceRepoRoots(data: AgyHookInput): string[] {
+  const candidates: string[] = [];
+  if (typeof data.cwd === "string" && data.cwd.trim()) {
+    candidates.push(data.cwd.trim());
+  }
+  if (Array.isArray(data.workspacePaths)) {
+    for (const p of data.workspacePaths) {
+      if (typeof p === "string" && p.trim()) candidates.push(p.trim());
+    }
+  }
+  if (candidates.length === 0) {
+    candidates.push(process.cwd());
+  }
+
+  const seen = new Set<string>();
+  const roots: string[] = [];
+  for (const cand of candidates) {
+    const root = findRepoRoot(cand);
+    if (!root) continue;
+    const key = normalizeRepoKey(root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    roots.push(root);
+  }
+  return roots;
+}
+
 /**
  * Resolves the target repository root for a hook event.
  * Priority:
  *  1. For file edit/write/replace tool calls, walk up from `toolCall.args.Path` first (multi-workspace safe)
- *  2. `data.cwd`
- *  3. `process.cwd()`
- *  4. `data.workspacePaths[]`
+ *  2. Workspace roots (`data.cwd` -> `data.workspacePaths[]` -> fallback `process.cwd()`)
  */
 export function resolveHookRepoRoot(data: AgyHookInput): string | null {
-  const candidates: string[] = [];
-
   const toolCall = data.toolCall;
   if (toolCall && typeof toolCall === "object" && toolCall.args && typeof toolCall.args === "object") {
     const rawTarget = extractTargetFilePath(toolCall.args);
     if (rawTarget) {
       const baseCwd = (typeof data.cwd === "string" && data.cwd.trim()) || process.cwd();
       const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
-      candidates.push(path.dirname(absTarget));
+      const targetRoot = findRepoRoot(path.dirname(absTarget));
+      if (targetRoot) return targetRoot;
     }
   }
 
-  if (typeof data.cwd === "string" && data.cwd.trim()) {
-    candidates.push(data.cwd.trim());
-  }
-  candidates.push(process.cwd());
+  return resolveWorkspaceRepoRoots(data)[0] ?? null;
+}
 
-  if (Array.isArray(data.workspacePaths)) {
-    for (const p of data.workspacePaths) {
-      if (typeof p === "string" && p.trim()) candidates.push(p.trim());
+function isColdStartLockedForToolUse(
+  repoRoot: string,
+  ownerSid: string | null,
+  ownerSess: SessionState | null,
+  data: AgyHookInput,
+): boolean {
+  if (!ownerSess || !ownerSid) return false;
+  if (!isColdStartGateEnabled()) return false;
+  if (ownerSess.turnSeq > 0) {
+    return isColdStartLocked(ownerSess);
+  }
+
+  // Target repo has no initialized session state for this session (e.g. cross-repo edit):
+  // fall back to primary workspace repo(s) for turn state.
+  const targetKey = normalizeRepoKey(repoRoot);
+  for (const wsRoot of resolveWorkspaceRepoRoots(data)) {
+    if (normalizeRepoKey(wsRoot) === targetKey) continue;
+    const wsSess = readSessionState(wsRoot, ownerSid);
+    if (wsSess.turnSeq > 0) {
+      return isColdStartLocked(wsSess);
     }
   }
 
-  for (const cand of candidates) {
-    const root = findRepoRoot(cand);
-    if (root) return root;
+  // Primary workspace is not a TrellisX repo (or has no initialized session):
+  // unlock via leading `!go` or transcript evidence of turn >= 2 (`step_index > 0`).
+  if (isColdStartBypassInput(data.lastUserInput)) {
+    return false;
   }
-  return null;
+  const tp = resolveTranscriptPath(data);
+  if (tp) {
+    const stepIdx = getLatestUserInputStep(tp);
+    if (stepIdx !== null && stepIdx > 0) {
+      return false;
+    }
+  }
+
+  return isColdStartLocked(ownerSess);
 }
 
 export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreInvocationOutput {
@@ -204,7 +269,7 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   const ownerSid = ownerConvId ? sanitizeSessionId(ownerConvId) : isChild ? null : sanitizeSessionId("default");
   const ownerSess = ownerSid ? readSessionState(repoRoot, ownerSid) : null;
   const active = ownerSid ? resolveActiveTask(repoRoot, undefined, ownerSid) : null;
-  const coldStartLocked = ownerSess !== null && !active && isColdStartLocked(ownerSess);
+  const coldStartLocked = !active && isColdStartLockedForToolUse(repoRoot, ownerSid, ownerSess, data);
 
   const buildingSlugs = coldStartLocked
     ? listActiveTasks(repoRoot)
@@ -407,18 +472,42 @@ export function runAgyHook(mode: string, rawStdin: string): string {
 
   try {
     const data: AgyHookInput = rawStdin.trim() ? (JSON.parse(rawStdin) as AgyHookInput) : {};
-    const repoRoot = resolveHookRepoRoot(data);
-    if (!repoRoot) return JSON.stringify(fallback);
 
     if (mode === "pre-invocation") {
-      return JSON.stringify(handlePreInvocation(repoRoot, data));
+      const roots = resolveWorkspaceRepoRoots(data);
+      if (roots.length === 0) return JSON.stringify(fallback);
+      const injectSteps: NonNullable<PreInvocationOutput["injectSteps"]> = [];
+      for (const root of roots) {
+        const out = handlePreInvocation(root, data);
+        if (out.injectSteps && out.injectSteps.length > 0) {
+          injectSteps.push(...out.injectSteps);
+        }
+      }
+      return JSON.stringify(injectSteps.length > 0 ? { injectSteps } : {});
     }
+
     if (mode === "pre-tool-use") {
+      const repoRoot = resolveHookRepoRoot(data);
+      if (!repoRoot) return JSON.stringify(fallback);
       return JSON.stringify(handlePreToolUse(repoRoot, data));
     }
+
     if (mode === "stop") {
-      return JSON.stringify(handleStop(repoRoot, data));
+      const roots = resolveWorkspaceRepoRoots(data);
+      if (roots.length === 0) return JSON.stringify(fallback);
+      const reasons: string[] = [];
+      for (const root of roots) {
+        const out = handleStop(root, data);
+        if (out.decision === "continue" && out.reason) {
+          reasons.push(out.reason);
+        }
+      }
+      if (reasons.length > 0) {
+        return JSON.stringify({ decision: "continue", reason: reasons.join("\n") });
+      }
+      return JSON.stringify({});
     }
+
     return JSON.stringify(fallback);
   } catch {
     return JSON.stringify(fallback);

@@ -1,11 +1,11 @@
 {
   ".trellis/spec/agy-hook-contract.md": {
-    "specHash": "17d2c70af2cc54aa07a67ae5c9bbd3f7",
+    "specHash": "c1ddcc52f617bdfb11c3e69c34c029d2",
     "files": {
       "src/hooks/agy-guard.ts": "2628b430c62a2152959ac666084c0681",
       "src/hooks/agy-runtime.ts": "4ae4ec83d681abf2c74345bfbd68f88c",
       "src/hooks/agy-transcript.ts": "6c1e972cc7ae823af8b3b48007eb942b",
-      "src/hooks/agy.ts": "bb490a8248922719f0c0f003ef2ef25a",
+      "src/hooks/agy.ts": "a321e07154dec5f64ca636448a6dee08",
       "src/hooks/shell.ts": "7ec473903a29f81b5f1dd8438175b981"
     }
   },

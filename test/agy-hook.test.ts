@@ -1150,3 +1150,206 @@ test("P0 regression: matcher/classifier covers create/delete/patch/run_workflow,
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("10: cross-repo cold-start turn fallback and multi-workspace PreInvocation/Stop fan-out", () => {
+  const primaryRepo = makeRepo();
+  const targetRepo = makeRepo();
+  const plainPrimary = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-plain-primary-"));
+  const transcriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-cross-transcript-"));
+  const prevEnv = process.env.TLX_COLD_START_GATE;
+  delete process.env.TLX_COLD_START_GATE;
+  try {
+    const targetFile = path.join(targetRepo, "src/app.ts");
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+    fs.writeFileSync(targetFile, "export const x = 1;\n", "utf8");
+
+    // 1. Cross-repo edit (primaryRepo has .trellis/, targetRepo is a sibling .trellis/ repo not in workspacePaths):
+    // Turn 1 in primaryRepo -> denied in targetRepo; Turn 2 in primaryRepo -> allowed in targetRepo
+    const sid = "cross-repo-turn";
+    runAgyHook("pre-invocation", JSON.stringify({ conversationId: sid, cwd: primaryRepo, lastUserInput: "deploy" }));
+    const denyT1 = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: sid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo],
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string; reason?: string };
+    assert.equal(denyT1.decision, "deny");
+    assert.match(denyT1.reason || "", /cold-start gate/);
+
+    runAgyHook("pre-invocation", JSON.stringify({ conversationId: sid, cwd: primaryRepo, lastUserInput: "continue" }));
+    const allowT2 = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: sid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo],
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(allowT2.decision, "allow");
+
+    // 2. Turn 1 `!go` in primaryRepo also unlocks cross-repo edit in targetRepo
+    const goSid = "cross-repo-go";
+    runAgyHook("pre-invocation", JSON.stringify({ conversationId: goSid, cwd: primaryRepo, lastUserInput: "!go sync" }));
+    const allowGo = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: goSid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo],
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(allowGo.decision, "allow");
+
+    // 3. Target repo's own `planning` task lock MUST still enforce even when primaryRepo is on Turn 2
+    createTask(targetRepo, "target-plan", "Target Plan", sid);
+    const denyPlan = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: sid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo],
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string; reason?: string };
+    assert.equal(denyPlan.decision, "deny");
+    assert.match(denyPlan.reason || "", /planning gate/);
+
+    // 4. Primary workspace has NO `.trellis/`: fallback to `!go` or transcript latest USER_INPUT step_index > 0
+    const plainSid = "plain-primary-sid";
+    const transcriptFile = path.join(transcriptDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptFile,
+      `${JSON.stringify({ type: "USER_INPUT", source: "USER", step_index: 0, content: "hi" })}\n`,
+      "utf8",
+    );
+    const denyPlainT1 = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: plainSid,
+          cwd: plainPrimary,
+          workspacePaths: [plainPrimary],
+          lastUserInput: "hi",
+          transcriptPath: transcriptFile,
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(denyPlainT1.decision, "deny");
+
+    const allowPlainGo = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: plainSid,
+          cwd: plainPrimary,
+          workspacePaths: [plainPrimary],
+          lastUserInput: "!go edit",
+          transcriptPath: transcriptFile,
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(allowPlainGo.decision, "allow");
+
+    fs.appendFileSync(
+      transcriptFile,
+      `${JSON.stringify({ type: "USER_INPUT", source: "USER", step_index: 8, content: "proceed" })}\n`,
+      "utf8",
+    );
+    const allowPlainT2 = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: plainSid,
+          cwd: plainPrimary,
+          workspacePaths: [plainPrimary],
+          lastUserInput: "proceed",
+          transcriptPath: transcriptFile,
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(allowPlainT2.decision, "allow");
+
+    // 5. Multi-workspace (`workspacePaths` contains both repos): PreInvocation advances both; Stop checks both
+    const multiSid = "multi-ws-sid";
+    runAgyHook(
+      "pre-invocation",
+      JSON.stringify({
+        conversationId: multiSid,
+        cwd: primaryRepo,
+        workspacePaths: [primaryRepo, targetRepo, targetRepo],
+        lastUserInput: "step 1",
+      }),
+    );
+    assert.equal(readSessionState(primaryRepo, multiSid).turnSeq, 1);
+    assert.equal(readSessionState(targetRepo, multiSid).turnSeq, 1);
+
+    // Advance to Turn 2 in both, edit targetRepo file covered by a stale Spec, verify Stop catches targetRepo
+    runAgyHook(
+      "pre-invocation",
+      JSON.stringify({
+        conversationId: multiSid,
+        cwd: primaryRepo,
+        workspacePaths: [primaryRepo, targetRepo],
+        lastUserInput: "step 2",
+      }),
+    );
+    assert.equal(readSessionState(targetRepo, multiSid).turnSeq, 2);
+
+    fs.writeFileSync(
+      path.join(targetRepo, ".trellis/spec/app.md"),
+      "---\ncovers:\n  - src/**\n---\n# App Spec\n",
+      "utf8",
+    );
+    ackSpec(targetRepo, ".trellis/spec/app.md");
+    const allowMultiEdit = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({
+          conversationId: multiSid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo, targetRepo],
+          toolCall: { name: "edit_file", args: { Path: targetFile } },
+        }),
+      ),
+    ) as { decision: string };
+    assert.equal(allowMultiEdit.decision, "allow");
+
+    fs.writeFileSync(targetFile, "export const x = 2;\n", "utf8");
+    const stopOut = JSON.parse(
+      runAgyHook(
+        "stop",
+        JSON.stringify({
+          conversationId: multiSid,
+          cwd: primaryRepo,
+          workspacePaths: [primaryRepo, targetRepo],
+          terminationReason: "NO_TOOL_CALL",
+        }),
+      ),
+    ) as { decision?: string; reason?: string };
+    assert.equal(stopOut.decision, "continue");
+    assert.match(stopOut.reason || "", /app\.md/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.TLX_COLD_START_GATE;
+    else process.env.TLX_COLD_START_GATE = prevEnv;
+    fs.rmSync(primaryRepo, { recursive: true, force: true });
+    fs.rmSync(targetRepo, { recursive: true, force: true });
+    fs.rmSync(plainPrimary, { recursive: true, force: true });
+    fs.rmSync(transcriptDir, { recursive: true, force: true });
+  }
+});

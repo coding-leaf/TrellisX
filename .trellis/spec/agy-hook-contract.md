@@ -10,7 +10,7 @@ covers:
 - 任何异常均 Fail-Open（`pre-invocation` 与 `stop` 返回 `{}`，`pre-tool-use` 返回 `{"decision":"allow"}`）。
 
 ## 仓库解析优先级（多工作区安全）
-- 文件类工具优先从 `toolCall.args` 目标路径向上查找 `.trellis/`；其次 `data.cwd` → `process.cwd()` → `data.workspacePaths[]`。
+- 文件类工具优先从 `toolCall.args` 目标路径向上查找 `.trellis/`；其次按 `data.cwd` → `data.workspacePaths[]`（均为空时回退 `process.cwd()`）。`PreInvocation` 与 `Stop` 按去重后的全部工作区 `.trellis/` 仓库根依次处理。
 
 ## 主会话 vs 子代理判定（严禁按 `.git` 文件一刀切）
 - `transcript.jsonl` 首行 `USER_INPUT` 正向判定为主会话，并自动清理 `child_sessions.json` 中的误记条目（自愈）；首行超 4 KB 截断时直接对 4 KB 头部字段匹配，保持 O(1) IO。
@@ -22,7 +22,7 @@ covers:
 - 轮次指纹从 `transcript.jsonl` 尾部 64 KB 块逆向取最新 `USER_INPUT` `step_index`（退回 `lastUserInput` 哈希，无证据返回 `null` 而非递增 `seq:`）；同轮 `init`/`input:<hash>` 升级至 `step:` 仅原地更新指纹不自增 `turnSeq`，无新用户输入证据时绝不自增；同轮同状态去重不重复注入。
 - 未绑定会话若仓内存在活跃任务，仅每会话注入 1 次 1 行 `tlx task use` 轻提示（`unboundHintShown`），不加锁。
 - **统一写闸门（`WriteGuard`：冷启动跨轮门 + `planning` 写锁）**：
-  - **冷启动门**：默认启用（`TLX_COLD_START_GATE=0|false|off` 可关闭）。无活跃任务且 `turnSeq <= freeCycleStartTurn` 时进入首轮只读对齐窗口（白名单仅 `.trellis/**` 与仓外路径）；首句 `!go` 在 `PreInvocation` 将 `freeCycleStartTurn` 压至 `turnSeq - 1` 当轮直通（不影响 `planning` 写锁）；仓内存在 `building` 任务时在拒信中提示 `tlx task use <slug>`。
+  - **冷启动门**：默认启用（`TLX_COLD_START_GATE=0|false|off` 可关闭）。无活跃任务且 `turnSeq <= freeCycleStartTurn` 时进入首轮只读对齐窗口（白名单仅 `.trellis/**` 与仓外路径）；首句 `!go` 在 `PreInvocation` 将 `freeCycleStartTurn` 压至 `turnSeq - 1` 当轮直通（不影响 `planning` 写锁）；仓内存在 `building` 任务时在拒信中提示 `tlx task use <slug>`。跨仓编辑且目标仓该会话尚未初始化（`turnSeq === 0`）时，回退读取主工作区同 `sessionId` 的冷启动轮次；主工作区无 `.trellis/` 时回退检查 `!go` 或 `transcript.jsonl` 最新 `USER_INPUT` 的 `step_index > 0`（目标仓自身 `planning` 任务锁仍正常生效）。
   - **`planning` 写锁**：主会话白名单为 `<task>/**` 与 `.trellis/.runtime/**`（及仓外路径），子代理白名单为 `<task>/research/**`（及仓外路径）；主/子相对路径统一按 `baseCwd` 解析。
   - **多通道原子拦截**：文件写（含 `create`/`delete`/`patch`，锁定期缺路径默认 `deny`）、`run_workflow`（锁定期 `deny`）、Shell 命令、隔离工作区（`swarm(action="add")` 与 `invoke_subagent` 兼容 `workspace ?? Workspace` 的 `share | branch`）均受 `WriteGuard` 约束；复合 Shell 命令先完整提取全部显式目标与不透明就地写命令（`sed -i`、`perl -i`、`patch`、`git apply|merge|cherry-pick|revert`、PowerShell 无路径写 cmdlet、内联脚本写文件），放行仓外路径与 `/dev/null` / `2>&1`，任一仓内目标越界或命中不透明写则整条 `deny`；仅当整条命令放行且主会话命中 `<task>/plan.md` 时才更新 `planWrittenTurn`。
 - `tlx task start` 的 slug 解析与 CLI 共享 `parseFlags`（跳过前置 flag）；同轮自批拦截（含单条复合命令串联 `tlx task create` 与 `tlx task start`，或同条命令先写 `plan.md` 再 `tlx task start`）优先于 `WriteGuard` Shell 拒信且不可被 `--force` 绕过；POSIX 桥接必须使用 `export TLX_SESSION_ID='...'; <cmd>` 以兼容复合命令。

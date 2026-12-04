@@ -107,6 +107,4 @@ tlx init
 
 ## 路线图
 
-- **个人 Skill 库（`~/.tlx/skills/`）**：支持 `tlx skill add / enable / disable / rm / export`，实现跨项目复用与 0 残留拔插。
-- **平台物理隔离（`platform:`）**：通用 Skill 投影到 `.agents/skills/`，平台专属 Skill 仅投影到对应私有目录，零串味。
 - **多平台与升级**：补齐 CodeBuddy / Claude / Codex 轻量 Hook、`tlx upgrade-core`（仅刷新内置 Skill，不动 `AGENTS.md`）与项目级配置覆盖。
