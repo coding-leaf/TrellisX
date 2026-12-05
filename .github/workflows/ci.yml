@@ -22,7 +22,4 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run typecheck
-      - run: node ./node_modules/typescript/bin/tsc -p tsconfig.test.json && node --test "dist-test/test/*.test.js"
-      - run: pnpm run build
-      - run: node ./dist/cli.js spec check
+      - run: pnpm run check
