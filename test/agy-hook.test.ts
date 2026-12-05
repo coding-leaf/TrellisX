@@ -47,9 +47,9 @@ test("hooks.json matcher glue integration covers every write/replace/command/swa
   }
 
   assert.equal(parsed.trellisx.Stop[0]?.command, "tlx hook stop");
-  assert.match(TEMPLATE_AGENTS_MD, /tlx spec match/);
-  assert.match(TEMPLATE_AGENTS_MD, /tlx spec check/);
-  assert.match(TEMPLATE_AGENTS_MD, /tlx diff-tests/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx task create/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx task use/);
+  assert.doesNotMatch(TEMPLATE_AGENTS_MD, /tlx spec match/);
 });
 
 test("1A Handoff: unbound session gets 1-line hint ONCE without lock, then tlx task use attaches cleanly", () => {
@@ -318,6 +318,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     // Create a covered source file, a test file, and a scoped Spec, then ack & commit baseline
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
     fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".trellis/spec"), { recursive: true });
     fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const v = 1;\n", "utf8");
     fs.writeFileSync(
       path.join(repo, "test/auth.test.ts"),
@@ -1311,6 +1312,7 @@ test("10: cross-repo cold-start turn fallback and multi-workspace PreInvocation/
     );
     assert.equal(readSessionState(targetRepo, multiSid).turnSeq, 2);
 
+    fs.mkdirSync(path.join(targetRepo, ".trellis/spec"), { recursive: true });
     fs.writeFileSync(
       path.join(targetRepo, ".trellis/spec/app.md"),
       "---\ncovers:\n  - src/**\n---\n# App Spec\n",

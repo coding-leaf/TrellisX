@@ -317,11 +317,25 @@ export function matchSpecs(
   options: { baseCommit?: string | null } = {},
 ): SpecMatchResult {
   const specs = discoverSpecs(repoRoot);
-  const globalSpecs = specs.filter((s) => s.covers.length === 0).map((s) => s.relPath);
-  const scopedSpecs = specs.filter((s) => s.covers.length > 0);
-
   const hasExplicit = Boolean(explicitTargets && explicitTargets.length > 0);
   const mode: "explicit" | "git-diff" = hasExplicit ? "explicit" : "git-diff";
+
+  if (specs.length === 0) {
+    const targets =
+      hasExplicit && explicitTargets
+        ? explicitTargets
+            .map((raw) => {
+              const trailingSlash = raw.endsWith("/") || raw.endsWith("\\");
+              const rel = relPosix(repoRoot, raw) ?? toPosix(raw);
+              return trailingSlash && rel && !rel.endsWith("/") ? `${rel}/` : rel;
+            })
+            .filter(Boolean)
+        : [];
+    return { mode, baseCommit: options.baseCommit ?? null, targets, matched: [], globalSpecs: [] };
+  }
+
+  const globalSpecs = specs.filter((s) => s.covers.length === 0).map((s) => s.relPath);
+  const scopedSpecs = specs.filter((s) => s.covers.length > 0);
 
   let targets: string[];
   if (hasExplicit && explicitTargets) {
@@ -397,6 +411,15 @@ function diffFileHashMaps(prev: Record<string, string>, curr: Record<string, str
 
 export function checkSpecs(repoRoot: string, options: { baseCommit?: string | null } = {}): SpecCheckResult {
   const specs = discoverSpecs(repoRoot);
+  if (specs.length === 0) {
+    return {
+      stale: [],
+      unmappedAreas: [],
+      checkedCount: 0,
+      routeOnlySpecs: [],
+      globalSpecs: [],
+    };
+  }
   const globalSpecs = specs
     .filter((s) => s.covers.length === 0 && getEffectiveWatch(s).length === 0)
     .map((s) => s.relPath);

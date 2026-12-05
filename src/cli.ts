@@ -21,14 +21,14 @@ import { runAgyHook } from "./hooks/agy.js";
 
 export { parseFlags };
 
-const HELP_TEXT = `TrellisX (tlx) — Lean AI-native coding harness (MVP-0)
+const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.0 — Lean AI-native coding harness
 
 Usage:
   tlx init [--force]
-      Bootstrap .trellis/, AGENTS.md, 4 core skills (.agents/skills/), and .agents/hooks.json
+      Bootstrap .trellis/, AGENTS.md, 3 core skills (.agents/skills/), and .agents/hooks.json
 
   tlx task create <slug> [--title "..."] [--session <id>]
-      Create a new task in planning state with plan.md template
+      Create a new task in planning state with lean plan.md (doubles as Handoff)
   tlx task use <slug> [--session <id>]
       Bind an existing active task to the current session (Handoff continuation)
   tlx task start [slug] [--session <id>]
@@ -40,6 +40,22 @@ Usage:
   tlx task archive [slug] [--session <id>]
       Move task to archive/ and append 1-line entry to archive/index.md
 
+  tlx spec [match|check|ack|--help]
+      Optional path-bound Spec routing & staleness checks (run \`tlx spec --help\` for frontmatter format)
+
+  tlx diff-tests [--base <ref>] [--session <id>]
+      Deterministic scan of modified/deleted existing test assertions in git diff
+
+  tlx hook <pre-invocation|pre-tool-use|stop>
+      Antigravity hook runner (reads JSON from stdin, writes JSON to stdout)
+`;
+
+const SPEC_HELP_TEXT = `TrellisX Spec — Optional path-bound gotchas & external contracts (.trellis/spec/*.md)
+
+Only write Specs for non-obvious external contracts or path-bound gotchas that cannot be inferred from reading source code.
+When no Specs exist under .trellis/spec/, \`tlx spec check\` / \`match\` short-circuit in O(1).
+
+Usage:
   tlx spec match [paths...] [--base <ref>] [--session <id>]
       Route relevant Specs via covers: (explicit paths in Plan, or task/git diff when omitted)
   tlx spec check [--base <ref>] [--session <id>]
@@ -47,11 +63,15 @@ Usage:
   tlx spec ack <spec-path>
       Record normalized watch: (fallback covers:) hashes in .trellis/spec/.ack.json (works before commit)
 
-  tlx diff-tests [--base <ref>] [--session <id>]
-      Deterministic scan of modified/deleted existing test assertions in git diff
-
-  tlx hook <pre-invocation|pre-tool-use|stop>
-      Antigravity hook runner (reads JSON from stdin, writes JSON to stdout)
+Frontmatter format (.trellis/spec/<domain>.md):
+  ---
+  covers:                 # routing globs for \`tlx spec match\` (omit for global cross-cutting Spec)
+    - src/api/**/*.{ts,tsx}
+  watch:                  # optional staleness globs (default: covers; use \`watch: []\` for route-only)
+    - src/api/types.ts
+  ignore:                 # optional exclusions
+    - "**/*.test.ts"
+  ---
 `;
 
 function requireRepoRoot(): string {
@@ -110,6 +130,11 @@ function main(): void {
 
   const cmd = argv[0];
   const rest = argv.slice(1);
+
+  if (cmd === "spec" && (!rest[0] || rest[0] === "--help" || rest[0] === "-h" || rest[0] === "help")) {
+    process.stdout.write(SPEC_HELP_TEXT);
+    return;
+  }
 
   if (cmd === "hook") {
     const mode = (rest[0] || "").trim().toLowerCase();
@@ -233,7 +258,11 @@ function main(): void {
       if (resolved.warning) console.warn(`Warning: ${resolved.warning}`);
       const res = checkSpecs(repoRoot, { baseCommit: resolved.baseCommit });
       if (res.stale.length === 0) {
-        console.log(`Spec Check: all ${res.checkedCount} watched spec(s) are up to date.`);
+        if (res.checkedCount === 0 && res.routeOnlySpecs.length === 0 && res.globalSpecs.length === 0) {
+          console.log("Spec Check: no specs configured.");
+        } else {
+          console.log(`Spec Check: all ${res.checkedCount} watched spec(s) are up to date.`);
+        }
       } else {
         console.log(`Spec Check: ${res.stale.length}/${res.checkedCount} watched spec(s) may be stale:`);
         for (const entry of res.stale) {
@@ -245,6 +274,9 @@ function main(): void {
           if (entry.note) console.log(`    note: ${entry.note}`);
           console.log(`    changed: ${entry.changedFiles.join(", ")}`);
         }
+        console.log(
+          "Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run `tlx spec ack <spec-path>`.",
+        );
       }
       if (res.unmappedAreas.length > 0) {
         console.log(`FYI 未关联 Spec 的改动区域（仅供参考）：${res.unmappedAreas.join(", ")}`);

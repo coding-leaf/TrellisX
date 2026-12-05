@@ -4,9 +4,7 @@ import {
   CORE_SKILLS,
   TEMPLATE_AGENTS_MD,
   TEMPLATE_AGY_HOOKS_JSON,
-  TEMPLATE_SPEC_README,
   TEMPLATE_TRELLIS_GITIGNORE,
-  TEMPLATE_WORKFLOW_MD,
 } from "../templates/content.js";
 import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
 
@@ -46,15 +44,6 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
     repoRoot,
     `${DIR_TRELLIS}/.gitignore`,
     TEMPLATE_TRELLIS_GITIGNORE,
-    force,
-    created,
-    skipped,
-  );
-  writeIfMissingOrForce(repoRoot, `${DIR_TRELLIS}/workflow.md`, TEMPLATE_WORKFLOW_MD, force, created, skipped);
-  writeIfMissingOrForce(
-    repoRoot,
-    `${DIR_TRELLIS}/spec/README.md`,
-    TEMPLATE_SPEC_README,
     force,
     created,
     skipped,

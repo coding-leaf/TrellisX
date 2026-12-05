@@ -233,3 +233,45 @@ test("watch: frontmatter decouples routing (covers) from staleness tracking (wat
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("zero-spec repo short-circuits checkSpecs and matchSpecs without emitting unmappedAreas", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-spec-empty-"));
+  try {
+    git(repo, "init");
+    git(repo, "config", "user.email", "test@example.com");
+    git(repo, "config", "user.name", "Test User");
+    initProject(repo);
+
+    fs.mkdirSync(path.join(repo, "internal/proxy"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "internal/proxy/server.go"), "package proxy\n", "utf8");
+
+    const checkRes = checkSpecs(repo);
+    assert.deepEqual(checkRes, {
+      stale: [],
+      unmappedAreas: [],
+      checkedCount: 0,
+      routeOnlySpecs: [],
+      globalSpecs: [],
+    });
+
+    const matchDiff = matchSpecs(repo);
+    assert.deepEqual(matchDiff, {
+      mode: "git-diff",
+      baseCommit: null,
+      targets: [],
+      matched: [],
+      globalSpecs: [],
+    });
+
+    const matchExplicit = matchSpecs(repo, ["internal/proxy/server.go"]);
+    assert.deepEqual(matchExplicit, {
+      mode: "explicit",
+      baseCommit: null,
+      targets: ["internal/proxy/server.go"],
+      matched: [],
+      globalSpecs: [],
+    });
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

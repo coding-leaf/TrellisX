@@ -19,10 +19,13 @@ test("initProject writes built-in skills directly to .agents/skills, creates .ag
     assert.ok(res.created.includes(".agents/hooks.json"));
     assert.equal(fs.existsSync(path.join(repo, ".agents/hooks.json")), true);
 
-    // Must NOT create legacy `.trellis/skills`, `.agent/`, or `.tlx-managed`
+    // Must NOT create legacy `.trellis/skills`, `.agent/`, `.tlx-managed`, `workflow.md`, `tlx-sync-spec`, or empty `.trellis/spec`
     assert.equal(fs.existsSync(path.join(repo, ".trellis/skills")), false);
+    assert.equal(fs.existsSync(path.join(repo, ".trellis/workflow.md")), false);
+    assert.equal(fs.existsSync(path.join(repo, ".trellis/spec")), false);
     assert.equal(fs.existsSync(path.join(repo, ".agent")), false);
-    for (const name of ["tlx-plan", "tlx-verify", "tlx-distill", "tlx-sync-spec"]) {
+    assert.equal(fs.existsSync(path.join(repo, ".agents/skills/tlx-sync-spec")), false);
+    for (const name of ["tlx-plan", "tlx-verify", "tlx-distill"]) {
       assert.equal(fs.existsSync(path.join(repo, `.agents/skills/${name}/SKILL.md`)), true);
       assert.equal(fs.existsSync(path.join(repo, `.agents/skills/${name}/.tlx-managed`)), false);
     }
