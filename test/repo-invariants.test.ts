@@ -192,3 +192,9 @@ test("repo invariant: archiveTask renames directory before writing status=archiv
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("repo invariant: root AGENTS.md stays within minimal context budget (<= 600 bytes)", () => {
+  const agentsPath = path.join(REPO_ROOT, "AGENTS.md");
+  const size = fs.statSync(agentsPath).size;
+  assert.ok(size > 0 && size <= 600, `AGENTS.md is ${size} bytes; keep root instructions <= 600 bytes`);
+});

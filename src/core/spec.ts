@@ -91,6 +91,50 @@ export function hashFileNormalized(absPath: string): string {
   return hasher.digest("hex").slice(0, 32);
 }
 
+function splitInlineYamlArray(inner: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let braceDepth = 0;
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < inner.length) {
+        cur += inner[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === "," && braceDepth === 0) {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
 export function parseSpecFrontmatter(content: string): { covers: string[]; watch?: string[]; ignore: string[] } {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return { covers: [], ignore: [] };
@@ -114,7 +158,7 @@ export function parseSpecFrontmatter(content: string): { covers: string[]; watch
       if (rest.startsWith("[") && rest.endsWith("]")) {
         const inner = rest.slice(1, -1).trim();
         if (inner) {
-          for (const part of inner.split(",")) {
+          for (const part of splitInlineYamlArray(inner)) {
             const val = stripQuotes(part.trim());
             if (val) targetList.push(val);
           }

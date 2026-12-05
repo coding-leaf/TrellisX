@@ -154,6 +154,14 @@ test("watch: frontmatter decouples routing (covers) from staleness tracking (wat
     "src/a.ts",
     "src/b.ts",
   ]);
+  assert.deepEqual(
+    parseSpecFrontmatter('---\ncovers: ["src/**/*.{ts,tsx}", src/{a,b}.ts]\nwatch: [src/{a,b}.ts]\n---\n'),
+    {
+      covers: ["src/**/*.{ts,tsx}", "src/{a,b}.ts"],
+      watch: ["src/{a,b}.ts"],
+      ignore: [],
+    },
+  );
   assert.deepEqual(parseSpecFrontmatter("---\ncovers: src/**\nwatch: src/a.ts\n---\n").watch, ["src/a.ts"]);
 
   const repo = makeGitRepo();
