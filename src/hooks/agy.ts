@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { scanTestDiff } from "../core/diff-tests.js";
+import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
 import { findRepoRoot, sanitizeSessionId } from "../core/paths.js";
 import {
@@ -32,6 +32,7 @@ import {
 } from "./agy-guard.js";
 import {
   getChildParentId,
+  hasReviewedTestDiffFingerprint,
   hasSeenStopFingerprint,
   isSessionTouched,
   markSessionTouched,
@@ -235,7 +236,7 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
       ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
         `Next: finish plan.md, present to user, wait for approval in next turn, then run \`tlx task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
       : `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
-        `Next: implement per plan.md -> sync stale specs (\`tlx spec check\`) -> read-only tlx-verify (delivery.md) -> commit & \`tlx task archive ${active.record.slug}\`.`;
+        `Next: implement per plan.md -> read-only tlx-verify (and \`tlx spec check\` if specs exist) -> commit & \`tlx task archive ${active.record.slug}\`.`;
 
   return {
     injectSteps: [
@@ -410,9 +411,10 @@ export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
   const baseCommit = resolveStopBaseCommit(repoRoot, active?.record.baseCommit);
   const specRes = checkSpecs(repoRoot, { baseCommit });
   const testRes = scanTestDiff(repoRoot, baseCommit);
-  const riskyTests = testRes.modifiedExistingTests.filter(
-    (item) => item.deletedEntireFile || item.suspectedAssertionLines.length > 0,
-  );
+  const allRiskyTests = filterRiskyModifiedTests(testRes);
+  const testFp = computeTestDiffFingerprint(allRiskyTests);
+  const riskyTests =
+    testFp && hasReviewedTestDiffFingerprint(repoRoot, sessionId, testFp) ? [] : allRiskyTests;
 
   if (specRes.stale.length === 0 && riskyTests.length === 0) {
     return {};

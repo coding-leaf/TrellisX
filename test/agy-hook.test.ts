@@ -47,9 +47,9 @@ test("hooks.json matcher glue integration covers every write/replace/command/swa
   }
 
   assert.equal(parsed.trellisx.Stop[0]?.command, "tlx hook stop");
-  assert.match(TEMPLATE_AGENTS_MD, /tlx spec match/);
-  assert.match(TEMPLATE_AGENTS_MD, /tlx spec check/);
-  assert.match(TEMPLATE_AGENTS_MD, /tlx diff-tests/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx task create/);
+  assert.match(TEMPLATE_AGENTS_MD, /tlx task use/);
+  assert.doesNotMatch(TEMPLATE_AGENTS_MD, /tlx spec match/);
 });
 
 test("1A Handoff: unbound session gets 1-line hint ONCE without lock, then tlx task use attaches cleanly", () => {
@@ -318,6 +318,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     // Create a covered source file, a test file, and a scoped Spec, then ack & commit baseline
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
     fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".trellis/spec"), { recursive: true });
     fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const v = 1;\n", "utf8");
     fs.writeFileSync(
       path.join(repo, "test/auth.test.ts"),
@@ -712,6 +713,12 @@ test("Cold-Start Turn Gate: blocks turn 1 unbound writes, unlocks turn 2, inheri
       "echo 'x' > src/auth.ts",
       "echo 'x' | tee src/auth.ts",
       `node -e "require('fs').writeFileSync('src/auth.ts', 'x')"`,
+      `python -c "open('web/a.txt', 'w').write('x')"`,
+      `python -c "open('web/a.txt', mode='wb').write(b'x')"`,
+      `python -c "open('web/a.txt', 'r+').write('x')"`,
+      "@'\nopen('src/auth.ts', 'w').write('hacked')\n'@ | python -",
+      "@'\nhello\n'@ > src/auth.ts",
+      "@'\nhello\n'@ | Set-Content src/auth.ts",
     ]) {
       const res = handlePreToolUse(repo, {
         conversationId: "cold-1",
@@ -742,6 +749,9 @@ test("Cold-Start Turn Gate: blocks turn 1 unbound writes, unlocks turn 2, inheri
       "echo note > .trellis/notes.md",
       'Set-Content -Path .trellis/notes.md -Value "ok"',
       'node -e "console.log(123)"',
+      `python -c "import gzip; print(gzip.open('web/dist/index.html.gz','rt',encoding='utf-8').read())"`,
+      `python -c "print(open('web/app.ts', encoding='windows-1252', errors='replace').read())"`,
+      "@'\nfor line in lines:\n    if '-->' in line or '*/' in line:\n        print(line)\n'@ | python -",
       "tlx spec match src/auth.ts",
     ]) {
       const res = handlePreToolUse(repo, {
@@ -1311,6 +1321,7 @@ test("10: cross-repo cold-start turn fallback and multi-workspace PreInvocation/
     );
     assert.equal(readSessionState(targetRepo, multiSid).turnSeq, 2);
 
+    fs.mkdirSync(path.join(targetRepo, ".trellis/spec"), { recursive: true });
     fs.writeFileSync(
       path.join(targetRepo, ".trellis/spec/app.md"),
       "---\ncovers:\n  - src/**\n---\n# App Spec\n",
@@ -1351,5 +1362,104 @@ test("10: cross-repo cold-start turn fallback and multi-workspace PreInvocation/
     fs.rmSync(targetRepo, { recursive: true, force: true });
     fs.rmSync(plainPrimary, { recursive: true, force: true });
     fs.rmSync(transcriptDir, { recursive: true, force: true });
+  }
+});
+
+test("Stop hook deduplicates test-diff alerts already audited by main-session tlx diff-tests, while catching new diffs and ignoring child reviews", () => {
+  const repo = makeRepo();
+  const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+  try {
+    execFileSync("git", ["init"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo, stdio: "ignore" });
+    fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, "test", "a.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\nassert.equal(2, 2);\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repo, "test", "b.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(3, 3);\n',
+      "utf8",
+    );
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add tests"], { cwd: repo, stdio: "ignore" });
+
+    const created = createTask(repo, "diff-dedup", "Diff Dedup", "main-diff");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
+    startTask(repo, "diff-dedup", { sessionId: "main-diff" });
+
+    // Edit test/a.test.ts via PreToolUse so session is touched and remove an assertion
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "main-diff",
+        cwd: repo,
+        toolCall: { name: "edit_file", args: { Path: path.join(repo, "test/a.test.ts") } },
+      }).decision,
+      "allow",
+    );
+    fs.writeFileSync(
+      path.join(repo, "test", "a.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\n',
+      "utf8",
+    );
+
+    // 1. Child session running `tlx diff-tests` must NOT mark main session as reviewed
+    assert.equal(
+      handlePreToolUse(repo, {
+        conversationId: "main-diff",
+        cwd: repo,
+        toolCall: { name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } },
+      }).decision,
+      "allow",
+    );
+    handlePreInvocation(repo, { conversationId: "child-diff", cwd: repo });
+    execFileSync(process.execPath, [cliPath, "diff-tests"], {
+      cwd: repo,
+      env: { ...process.env, TLX_SESSION_ID: "child-diff" },
+      stdio: "ignore",
+    });
+
+    // Main session still gets blocked before auditing itself
+    // (Use a separate session or check directly: main-diff hasn't reviewed yet)
+    // Wait: to avoid recording stop fingerprint yet, verify via main-diff running diff-tests first on a fresh check,
+    // OR test child non-suppression on main-diff-child first:
+    const stopAfterChild = handleStop(repo, {
+      conversationId: "main-diff",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+    });
+    assert.equal(stopAfterChild.decision, "continue");
+    assert.match(stopAfterChild.reason || "", /a\.test\.ts/);
+
+    // 2. Now modify test/b.test.ts (new unseen diff), proactively run `tlx diff-tests` as main-diff, then Stop -> MUST allow without re-blocking!
+    fs.writeFileSync(path.join(repo, "test", "b.test.ts"), 'import assert from "node:assert/strict";\n', "utf8");
+    execFileSync(process.execPath, [cliPath, "diff-tests"], {
+      cwd: repo,
+      env: { ...process.env, TLX_SESSION_ID: "main-diff" },
+      stdio: "ignore",
+    });
+    const stopAfterMainAudit = handleStop(repo, {
+      conversationId: "main-diff",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+    });
+    assert.deepEqual(stopAfterMainAudit, {});
+
+    // 3. Subsequent deletion of test/b.test.ts changes the test diff fingerprint -> Stop MUST block again!
+    fs.rmSync(path.join(repo, "test", "b.test.ts"));
+    const stopAfterNewDeletion = handleStop(repo, {
+      conversationId: "main-diff",
+      cwd: repo,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+    });
+    assert.equal(stopAfterNewDeletion.decision, "continue");
+    assert.match(stopAfterNewDeletion.reason || "", /b\.test\.ts \[DELETED\]/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

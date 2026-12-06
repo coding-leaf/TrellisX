@@ -349,6 +349,7 @@ test("Drift #2: child git apply/merge/cherry-pick/revert propagates touched to p
   const repo = makeRepo(true);
   try {
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".trellis", "spec"), { recursive: true });
     fs.writeFileSync(path.join(repo, "src", "auth.ts"), "export const v = 1;\n", "utf8");
     fs.writeFileSync(
       path.join(repo, ".trellis", "spec", "auth.md"),

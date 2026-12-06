@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { getUnifiedDiff, getWorkingTreeChangedFiles, isGitRepo } from "./git.js";
 import { toPosix } from "./paths.js";
 
@@ -139,4 +140,25 @@ export function scanTestDiff(repoRoot: string, baseRef?: string | null): DiffTes
     modifiedExistingTests: Array.from(modifiedMap.values()).sort((a, b) => a.file.localeCompare(b.file)),
     addedTestFiles: Array.from(addedSet).sort(),
   };
+}
+
+export function filterRiskyModifiedTests(res: DiffTestsResult): ModifiedTestFile[] {
+  return res.modifiedExistingTests.filter(
+    (item) => item.deletedEntireFile || item.suspectedAssertionLines.length > 0,
+  );
+}
+
+export function computeTestDiffFingerprint(riskyTests: ModifiedTestFile[]): string | null {
+  if (riskyTests.length === 0) return null;
+  const payload = JSON.stringify(
+    riskyTests
+      .map((t) => ({
+        file: t.file,
+        del: t.deletedEntireFile,
+        cnt: t.removedLineCount,
+        lines: t.suspectedAssertionLines,
+      }))
+      .sort((a, b) => a.file.localeCompare(b.file)),
+  );
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 16);
 }

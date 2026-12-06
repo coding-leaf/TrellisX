@@ -1,7 +1,7 @@
 {
   "name": "trellisx",
-  "version": "0.1.0",
-  "description": "Lean AI-native coding harness for modern frontier models (MVP-0)",
+  "version": "0.2.0-beta.0",
+  "description": "Lean AI-native coding harness for modern frontier models",
   "type": "module",
   "bin": {
     "tlx": "./dist/cli.js"

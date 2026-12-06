@@ -165,7 +165,7 @@ export function buildWriteGuardDenyReason(
     return (
       `[tlx cold-start gate] First turn without an active task is read-only; ${actor} ${targetDesc} is blocked. ` +
       `Do NOT bypass via shell commands/scripts. ` +
-      `For ambiguous or multi-module work, ask 2-4 focused questions (with recommendations) or run \`tlx task create <slug>\`; ` +
+      `For ambiguous or multi-module work, ask focused clarifying questions (with recommendations) or run \`tlx task create <slug>\`; ` +
       `for a clear small fix, state your planned change in 1-3 lines and wait for the user's next turn to unlock (or prefix prompt with \`!go\`).` +
       resumeHint
     );
