@@ -14,6 +14,7 @@ export interface ChildSessionEntry {
 interface StopDedupEntry {
   ts: number;
   fingerprints: string[];
+  reviewedTestFingerprints?: string[];
 }
 
 function agyStateDirReadOnly(repoRoot: string): string {
@@ -180,28 +181,68 @@ export function isSessionTouched(repoRoot: string, convId: string): boolean {
   return typeof ts === "number" && Date.now() - ts < CHILD_TTL_MS;
 }
 
+function pruneStopDedupSessions(
+  raw: Record<string, StopDedupEntry> | undefined,
+  now: number,
+): Record<string, StopDedupEntry> {
+  const sessions: Record<string, StopDedupEntry> = {};
+  if (!raw) return sessions;
+  for (const [k, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry.ts !== "number" || now - entry.ts >= CHILD_TTL_MS) continue;
+    const fps = Array.isArray(entry.fingerprints) ? entry.fingerprints.slice(-MAX_STOP_FINGERPRINTS) : [];
+    const reviewed = Array.isArray(entry.reviewedTestFingerprints)
+      ? entry.reviewedTestFingerprints.slice(-MAX_STOP_FINGERPRINTS)
+      : undefined;
+    sessions[k] = reviewed && reviewed.length > 0 ? { ts: entry.ts, fingerprints: fps, reviewedTestFingerprints: reviewed } : { ts: entry.ts, fingerprints: fps };
+  }
+  return sessions;
+}
+
 export function hasSeenStopFingerprint(repoRoot: string, sessionId: string, fingerprint: string): boolean {
+  const sid = sanitizeSessionId(sessionId || "default");
   const dedupPath = path.join(agyStateDirReadOnly(repoRoot), "stop_dedup.json");
   const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
-  const entry = prev?.sessions?.[sessionId];
+  const entry = prev?.sessions?.[sid];
   if (!entry || typeof entry.ts !== "number" || Date.now() - entry.ts >= CHILD_TTL_MS) return false;
   return Array.isArray(entry.fingerprints) && entry.fingerprints.includes(fingerprint);
 }
 
 export function recordStopFingerprint(repoRoot: string, sessionId: string, fingerprint: string): void {
+  const sid = sanitizeSessionId(sessionId || "default");
   const now = Date.now();
   const dedupPath = path.join(agyStateDir(repoRoot), "stop_dedup.json");
   const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
-  const sessions: Record<string, StopDedupEntry> = {};
-  if (prev?.sessions) {
-    for (const [k, entry] of Object.entries(prev.sessions)) {
-      if (entry && typeof entry.ts === "number" && now - entry.ts < CHILD_TTL_MS && Array.isArray(entry.fingerprints)) {
-        sessions[k] = { ts: entry.ts, fingerprints: entry.fingerprints.slice(-MAX_STOP_FINGERPRINTS) };
-      }
-    }
-  }
-  const existing = sessions[sessionId]?.fingerprints ?? [];
+  const sessions = pruneStopDedupSessions(prev?.sessions, now);
+  const existing = sessions[sid]?.fingerprints ?? [];
   const next = existing.includes(fingerprint) ? existing : [...existing, fingerprint].slice(-MAX_STOP_FINGERPRINTS);
-  sessions[sessionId] = { ts: now, fingerprints: next };
+  const reviewed = sessions[sid]?.reviewedTestFingerprints;
+  sessions[sid] =
+    reviewed && reviewed.length > 0
+      ? { ts: now, fingerprints: next, reviewedTestFingerprints: reviewed }
+      : { ts: now, fingerprints: next };
+  writeJsonAtomic(dedupPath, { sessions });
+}
+
+export function hasReviewedTestDiffFingerprint(repoRoot: string, sessionId: string, fingerprint: string): boolean {
+  const sid = sanitizeSessionId(sessionId || "default");
+  const dedupPath = path.join(agyStateDirReadOnly(repoRoot), "stop_dedup.json");
+  const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
+  const entry = prev?.sessions?.[sid];
+  if (!entry || typeof entry.ts !== "number" || Date.now() - entry.ts >= CHILD_TTL_MS) return false;
+  return Array.isArray(entry.reviewedTestFingerprints) && entry.reviewedTestFingerprints.includes(fingerprint);
+}
+
+export function recordReviewedTestDiffFingerprint(repoRoot: string, sessionId: string, fingerprint: string): void {
+  const sid = sanitizeSessionId(sessionId || "default");
+  const now = Date.now();
+  const dedupPath = path.join(agyStateDir(repoRoot), "stop_dedup.json");
+  const prev = readJson<{ sessions?: Record<string, StopDedupEntry> }>(dedupPath);
+  const sessions = pruneStopDedupSessions(prev?.sessions, now);
+  const existingReviewed = sessions[sid]?.reviewedTestFingerprints ?? [];
+  const nextReviewed = existingReviewed.includes(fingerprint)
+    ? existingReviewed
+    : [...existingReviewed, fingerprint].slice(-MAX_STOP_FINGERPRINTS);
+  const existingFps = sessions[sid]?.fingerprints ?? [];
+  sessions[sid] = { ts: now, fingerprints: existingFps, reviewedTestFingerprints: nextReviewed };
   writeJsonAtomic(dedupPath, { sessions });
 }

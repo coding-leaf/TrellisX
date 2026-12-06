@@ -2,12 +2,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { scanTestDiff } from "./core/diff-tests.js";
+import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "./core/diff-tests.js";
 import { parseFlags } from "./core/flags.js";
 import { isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot } from "./core/paths.js";
-import { ackSpec, checkSpecs, matchSpecs } from "./core/spec.js";
+import { ackSpecs, checkSpecs, matchSpecs } from "./core/spec.js";
 import {
   archiveTask,
   createTask,
@@ -17,6 +17,7 @@ import {
   startTask,
   useTask,
 } from "./core/task.js";
+import { isKnownChildSession, recordReviewedTestDiffFingerprint } from "./hooks/agy-runtime.js";
 import { runAgyHook } from "./hooks/agy.js";
 
 export { parseFlags };
@@ -60,7 +61,7 @@ Usage:
       Route relevant Specs via covers: (explicit paths in Plan, or task/git diff when omitted)
   tlx spec check [--base <ref>] [--session <id>]
       Check stale Specs via watch: (fallback covers:) content hash / git fallback + unmapped areas
-  tlx spec ack <spec-path>
+  tlx spec ack <spec-path> [spec-path...]
       Record normalized watch: (fallback covers:) hashes in .trellis/spec/.ack.json (works before commit)
 
 Frontmatter format (.trellis/spec/<domain>.md):
@@ -275,7 +276,7 @@ function main(): void {
           console.log(`    changed: ${entry.changedFiles.join(", ")}`);
         }
         console.log(
-          "Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run `tlx spec ack <spec-path>`.",
+          "Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run `tlx spec ack <spec-path> [spec-path...]`.",
         );
       }
       if (res.unmappedAreas.length > 0) {
@@ -291,12 +292,13 @@ function main(): void {
     }
 
     if (sub === "ack") {
-      const target = positional[0];
-      if (!target) throw new Error("Usage: tlx spec ack <spec-path>");
-      const acked = ackSpec(repoRoot, target);
-      console.log(
-        `Acked ${acked.specRelPath} (specHash=${acked.specHash.slice(0, 8)}, files=${acked.fileCount}) -> .trellis/spec/.ack.json`,
-      );
+      if (positional.length === 0) throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
+      const ackedList = ackSpecs(repoRoot, positional);
+      for (const acked of ackedList) {
+        console.log(
+          `Acked ${acked.specRelPath} (specHash=${acked.specHash.slice(0, 8)}, files=${acked.fileCount}) -> .trellis/spec/.ack.json`,
+        );
+      }
       return;
     }
 
@@ -325,6 +327,20 @@ function main(): void {
     }
     if (res.addedTestFiles.length > 0) {
       console.log(`  Added new test files: ${res.addedTestFiles.join(", ")}`);
+    }
+    const explicitSessionId =
+      (typeof flags.session === "string" && flags.session.trim()) ||
+      (process.env.TLX_SESSION_ID && process.env.TLX_SESSION_ID.trim()) ||
+      "";
+    if (explicitSessionId && !isKnownChildSession(repoRoot, explicitSessionId)) {
+      const testFp = computeTestDiffFingerprint(filterRiskyModifiedTests(res));
+      if (testFp) {
+        try {
+          recordReviewedTestDiffFingerprint(repoRoot, explicitSessionId, testFp);
+        } catch {
+          // Non-fatal: CLI audit output already succeeded
+        }
+      }
     }
     return;
   }

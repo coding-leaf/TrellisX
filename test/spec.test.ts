@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { isTargetIgnored, matchesGlob, patternIntersectsTarget } from "../src/core/glob.js";
 import { initProject } from "../src/core/init.js";
-import { ackSpec, checkSpecs, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
+import { ackSpec, ackSpecs, checkSpecs, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
 import { createTask } from "../src/core/task.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -271,6 +271,56 @@ test("zero-spec repo short-circuits checkSpecs and matchSpecs without emitting u
       matched: [],
       globalSpecs: [],
     });
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("ackSpecs supports atomic multi-path ack, deduplicates paths, and rejects all on any invalid spec", () => {
+  const repo = makeGitRepo();
+  try {
+    // Add a second watched spec and establish a clean ack baseline for both
+    fs.mkdirSync(path.join(repo, ".trellis/spec/frontend"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/frontend/ui.md"),
+      "---\ncovers:\n  - src/ui/**/*.tsx\n---\n# UI Spec\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(repo, "src/ui"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/ui/Button.tsx"), "export const Button = () => null;\n", "utf8");
+    ackSpecs(repo, ["backend/api.md", "frontend/ui.md"]);
+    assert.equal(checkSpecs(repo).stale.length, 0);
+
+    // Modify both API and UI watched files so both specs become stale
+    fs.writeFileSync(path.join(repo, "src/api/routes/user.ts"), "export const v = 2;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/ui/Button.tsx"), "export const Button = () => <button>ok</button>;\n", "utf8");
+
+    const beforeCheck = checkSpecs(repo);
+    assert.equal(beforeCheck.stale.length, 2);
+
+    // Atomic failure: if second path does not exist, neither spec should be acked
+    const ackBefore = readAckMap(repo);
+    assert.throws(() => ackSpecs(repo, ["backend/api.md", "backend/nonexistent.md"]), /not found/);
+    assert.deepEqual(readAckMap(repo), ackBefore);
+
+    // Multi-path ack via CLI (including duplicate path) succeeds in one write and clears both stale specs
+    const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+    const out = execFileSync(
+      process.execPath,
+      [cliPath, "spec", "ack", ".trellis/spec/backend/api.md", "frontend/ui.md", "backend/api.md"],
+      { cwd: repo, encoding: "utf8" },
+    );
+    assert.match(out, /Acked \.trellis\/spec\/backend\/api\.md/);
+    assert.match(out, /Acked \.trellis\/spec\/frontend\/ui\.md/);
+    assert.equal(out.trim().split(/\r?\n/).length, 2);
+    assert.equal(checkSpecs(repo).stale.length, 0);
+
+    // Direct API ackSpecs also returns deduplicated results cleanly
+    const res = ackSpecs(repo, ["backend/api.md", "frontend/ui.md"]);
+    assert.deepEqual(
+      res.map((r) => r.specRelPath),
+      [".trellis/spec/backend/api.md", ".trellis/spec/frontend/ui.md"],
+    );
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

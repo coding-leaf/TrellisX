@@ -14,9 +14,46 @@ export interface ShellWriteAnalysis {
 
 const NULL_SINK_RE = /^(?:\/dev\/null|nul|\$null)$/i;
 const LEADING_ENV_ASSIGN_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/;
+const INLINE_WRITE_PATTERN_RE =
+  /(?:\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bopen(?:Sync)?\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtUs]*[wax+][rbtUxwas+]*['"])/i;
+const PIPED_INTERPRETER_RE = /\|\s*(?:node|python|python3|py)\b/i;
 
 function resolveTargetAbs(rawTarget: string, baseCwd: string): string {
   return path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+}
+
+/**
+ * Matches a PowerShell here-string opener (`@'` or `@"` followed by optional horizontal whitespace and newline).
+ */
+function matchPowerShellHereStringOpen(text: string, i: number): { delim: "'" | '"'; bodyStart: number } | null {
+  if (text[i] !== "@") return null;
+  const delim = text[i + 1];
+  if (delim !== "'" && delim !== '"') return null;
+  let j = i + 2;
+  while (j < text.length && (text[j] === " " || text[j] === "\t")) j += 1;
+  if (text[j] === "\r" && text[j + 1] === "\n") {
+    return { delim, bodyStart: j + 2 };
+  }
+  if (text[j] === "\n") {
+    return { delim, bodyStart: j + 1 };
+  }
+  return null;
+}
+
+/**
+ * Finds the index immediately after the closing PowerShell here-string delimiter (`'@` or `"@` at line start).
+ */
+function findPowerShellHereStringEnd(text: string, bodyStart: number, delim: "'" | '"'): number {
+  let pos = bodyStart;
+  while (pos < text.length) {
+    if (text[pos] === delim && text[pos + 1] === "@") {
+      return pos + 2;
+    }
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) return text.length;
+    pos = nl + 1;
+  }
+  return text.length;
 }
 
 export function splitShellSegments(cmd: string): string[] {
@@ -33,6 +70,13 @@ export function splitShellSegments(cmd: string): string[] {
       } else if (ch === quote) {
         quote = null;
       }
+      continue;
+    }
+    const hs = matchPowerShellHereStringOpen(cmd, i);
+    if (hs) {
+      const end = findPowerShellHereStringEnd(cmd, hs.bodyStart, hs.delim);
+      cur += cmd.slice(i, end);
+      i = end - 1;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -88,6 +132,11 @@ function extractUnquotedRedirectTargets(seg: string): string[] {
       } else if (ch === quote) {
         quote = null;
       }
+      continue;
+    }
+    const hs = matchPowerShellHereStringOpen(seg, i);
+    if (hs) {
+      i = findPowerShellHereStringEnd(seg, hs.bodyStart, hs.delim) - 1;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -160,9 +209,7 @@ export function analyzeShellWrite(cmd: string, baseCwd: string): ShellWriteAnaly
         } else if (
           /^(?:node|python|python3|py)\b/i.test(seg) &&
           /\s(?:-[ec]|--eval)\b/i.test(seg) &&
-          /(?:\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bopen\s*\([^)]*['"][wa])/i.test(
-            seg,
-          )
+          INLINE_WRITE_PATTERN_RE.test(seg)
         ) {
           opaqueWriteReason = "inline script file write";
         }
@@ -206,6 +253,10 @@ export function analyzeShellWrite(cmd: string, baseCwd: string): ShellWriteAnaly
         });
       }
     }
+  }
+
+  if (!opaqueWriteReason && PIPED_INTERPRETER_RE.test(cmd) && INLINE_WRITE_PATTERN_RE.test(cmd)) {
+    opaqueWriteReason = "inline script file write";
   }
 
   return { explicitTargets, opaqueWriteReason };

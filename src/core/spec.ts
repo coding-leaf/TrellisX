@@ -517,32 +517,45 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
   };
 }
 
-export function ackSpec(
-  repoRoot: string,
-  specArg: string,
-): { specRelPath: string; specHash: string; fileCount: number } {
-  const specs = discoverSpecs(repoRoot);
-  const cleanArg = toPosix(specArg.trim());
-  const prefixed = cleanArg.startsWith(`${DIR_TRELLIS}/spec/`) ? cleanArg : `${DIR_TRELLIS}/spec/${cleanArg}`;
-  const found = specs.find((s) => s.relPath === cleanArg || s.relPath === prefixed);
-  if (!found) {
-    throw new Error(`Spec "${specArg}" not found under .trellis/spec/.`);
+export interface AckSpecResult {
+  specRelPath: string;
+  specHash: string;
+  fileCount: number;
+}
+
+export function ackSpecs(repoRoot: string, specArgs: string[]): AckSpecResult[] {
+  if (specArgs.length === 0) {
+    throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
   }
-  const watchPatterns = getEffectiveWatch(found);
-  if (watchPatterns.length === 0) {
-    if (found.covers.length > 0) {
-      throw new Error(
-        `Spec "${found.relPath}" has watch: [] (route-only spec does not participate in staleness checks or ack).`,
-      );
+
+  const specs = discoverSpecs(repoRoot);
+  const resolvedSpecs: SpecDoc[] = [];
+  const seen = new Set<string>();
+
+  for (const specArg of specArgs) {
+    const cleanArg = toPosix(specArg.trim());
+    const prefixed = cleanArg.startsWith(`${DIR_TRELLIS}/spec/`) ? cleanArg : `${DIR_TRELLIS}/spec/${cleanArg}`;
+    const found = specs.find((s) => s.relPath === cleanArg || s.relPath === prefixed);
+    if (!found) {
+      throw new Error(`Spec "${specArg}" not found under .trellis/spec/.`);
     }
-    throw new Error(`Spec "${found.relPath}" has no covers:/watch: frontmatter (global cross-cutting specs do not need ack).`);
+    const watchPatterns = getEffectiveWatch(found);
+    if (watchPatterns.length === 0) {
+      if (found.covers.length > 0) {
+        throw new Error(
+          `Spec "${found.relPath}" has watch: [] (route-only spec does not participate in staleness checks or ack).`,
+        );
+      }
+      throw new Error(`Spec "${found.relPath}" has no covers:/watch: frontmatter (global cross-cutting specs do not need ack).`);
+    }
+    if (!seen.has(found.relPath)) {
+      seen.add(found.relPath);
+      resolvedSpecs.push(found);
+    }
   }
 
   const gitAvailable = isGitRepo(repoRoot);
   const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
-  const specHash = hashFileNormalized(found.absPath);
-  const files = snapshotWatchedFiles(repoRoot, found, allRepoFiles);
-
   const watchedRelSet = new Set(specs.filter((s) => getEffectiveWatch(s).length > 0).map((s) => s.relPath));
   const ackMap = readAckMap(repoRoot);
   for (const key of Object.keys(ackMap)) {
@@ -550,8 +563,19 @@ export function ackSpec(
       delete ackMap[key];
     }
   }
-  ackMap[found.relPath] = { specHash, files };
-  writeAckMap(repoRoot, ackMap);
 
-  return { specRelPath: found.relPath, specHash, fileCount: Object.keys(files).length };
+  const results: AckSpecResult[] = [];
+  for (const found of resolvedSpecs) {
+    const specHash = hashFileNormalized(found.absPath);
+    const files = snapshotWatchedFiles(repoRoot, found, allRepoFiles);
+    ackMap[found.relPath] = { specHash, files };
+    results.push({ specRelPath: found.relPath, specHash, fileCount: Object.keys(files).length });
+  }
+
+  writeAckMap(repoRoot, ackMap);
+  return results;
+}
+
+export function ackSpec(repoRoot: string, specArg: string): AckSpecResult {
+  return ackSpecs(repoRoot, [specArg])[0];
 }
