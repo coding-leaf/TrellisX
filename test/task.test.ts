@@ -253,3 +253,62 @@ test("placeholder gate only blocks standalone non-fenced marker lines, ignoring 
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("flags parsing handles minimal/all/clear/-a, createTask rejects legacy unowned slug duplicates, and hints respect minimal repos", () => {
+  // 1. Boolean flags do not swallow trailing flags/positionals; `-a` works for `task list -a`
+  const minimalForced = parseFlags(["--minimal", "-f"]);
+  assert.equal(minimalForced.flags.minimal, true);
+  assert.equal(minimalForced.flags.f, true);
+  assert.deepEqual(minimalForced.positional, []);
+
+  const clearPos = parseFlags(["--clear", "extra-pos"]);
+  assert.equal(clearPos.flags.clear, true);
+  assert.deepEqual(clearPos.positional, ["extra-pos"]);
+
+  const shortAll = parseFlags(["-a"]);
+  assert.equal(shortAll.flags.a, true);
+  assert.deepEqual(shortAll.positional, []);
+
+  const afterDoubleDash = parseFlags(["--force", "--", "--not-a-flag", "slug"]);
+  assert.equal(afterDoubleDash.flags.force, true);
+  assert.deepEqual(afterDoubleDash.positional, ["--not-a-flag", "slug"]);
+
+  const repo = makeTempRepo(true);
+  const minimalRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-minimal-hint-"));
+  try {
+    // 2. End-to-end `task list -a` via CLI lists tasks from other users
+    createTask(repo, "other-user-task", "Other User Task", "sess-other", "teammate-z");
+    const listAllOut = execFileSync(process.execPath, [".trellis/bin/cli.js", "task", "list", "-a"], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+    assert.match(listAllOut, /@teammate-z\s+other-user-task/);
+
+    // 3. createTask blocks creating a duplicate slug when a legacy unowned flat task of the same slug is active
+    const legacyDir = path.join(repo, ".trellis/tasks/2026-01-01-legacy-dup");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify({
+        slug: "legacy-dup",
+        dirName: "2026-01-01-legacy-dup",
+        title: "Legacy Dup",
+        status: "building",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => createTask(repo, "legacy-dup", "Duplicate", "sess-dup", "alice"),
+      /legacy unowned task/,
+    );
+
+    // 4. useTask error hint uses `tlx` in `--minimal` repos and `node .trellis/bin/cli.js` in standalone repos
+    initProject(minimalRepo, { minimal: true });
+    assert.throws(() => useTask(minimalRepo, "missing-task"), /`tlx task list --all`/);
+    assert.throws(() => useTask(repo, "missing-task"), /`node \.trellis\/bin\/cli\.js task list --all`/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(minimalRepo, { recursive: true, force: true });
+  }
+});

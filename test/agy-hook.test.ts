@@ -608,7 +608,10 @@ test("blocks compound `tlx task create && tlx task start` bypass and propagates 
       },
     });
     assert.equal(denyCompound.decision, "deny");
-    assert.match(denyCompound.reason || "", /Cannot chain `tlx task create` and `tlx task start`/);
+    assert.match(
+      denyCompound.reason || "",
+      /Cannot chain `node \.trellis\/bin\/cli\.js task create` and `node \.trellis\/bin\/cli\.js task start`/,
+    );
 
     // 2. Nested spawn: root main session (planning) -> coordinator child -> grandchild worker
     const created = createTask(repo, "nested-swarm", "Nested Swarm", "root-main");
@@ -1529,6 +1532,148 @@ test("standalone repo CLI (`node .trellis/bin/cli.js`) gets identical session br
       fs.rmSync(otherRepo, { recursive: true, force: true });
     }
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("plan start gate forwards --user and TLX_USER, checks all compound starts, and fails closed on ambiguity/invalid user", () => {
+  const repo = makeRepo();
+  const prevEnvUser = process.env.TLX_USER;
+  delete process.env.TLX_USER;
+  try {
+    // Fix local user identity to "charlie" so global git/OS user never matches alice/bob
+    fs.mkdirSync(path.join(repo, ".trellis/.runtime"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".trellis/.runtime/user"), "charlie\n", "utf8");
+
+    // Create same slug "shared-slug" for both alice and bob
+    const aliceTask = createTask(repo, "shared-slug", "Alice Shared", "sess-alice", "alice");
+    const bobTask = createTask(repo, "shared-slug", "Bob Shared", "sess-bob", "bob");
+    fs.writeFileSync(path.join(aliceTask.absDir, "plan.md"), "# Plan\n\nAlice ready.\n", "utf8");
+    // Leave bobTask's plan.md with untouched template placeholder
+
+    handlePreInvocation(repo, { conversationId: "sess-charlie", cwd: repo, lastUserInput: "turn 1" });
+    // Simulate turn 1 wrote plan.md for sess-charlie
+    const sessPath = path.join(repo, ".trellis/.runtime/sessions/sess-charlie.json");
+    const sess = JSON.parse(fs.readFileSync(sessPath, "utf8")) as Record<string, unknown>;
+    sess.planWrittenTurn = 1;
+    fs.writeFileSync(sessPath, JSON.stringify(sess, null, 2), "utf8");
+
+    // 1. Ambiguous bare slug MUST fail-closed (decision: "deny") instead of fail-open
+    const denyAmbiguous = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "node .trellis/bin/cli.js task start shared-slug" } },
+    });
+    assert.equal(denyAmbiguous.decision, "deny");
+    assert.match(denyAmbiguous.reason || "", /Ambiguous task/);
+
+    // 2. Same-turn start with explicit `--user alice` forwards owner and denies same-turn start
+    const denyFlagOwner = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "node .trellis/bin/cli.js task start shared-slug --user alice" },
+      },
+    });
+    assert.equal(denyFlagOwner.decision, "deny");
+    assert.match(denyFlagOwner.reason || "", /same turn/);
+
+    // 3. Leading `TLX_USER=bob` and PowerShell `$env:TLX_USER='bob'` forward owner and catch bob's untouched placeholder
+    const denyLeadingEnv = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "TLX_USER=bob node --no-warnings .trellis/bin/cli.js task start shared-slug" },
+      },
+    });
+    assert.equal(denyLeadingEnv.decision, "deny");
+    assert.match(denyLeadingEnv.reason || "", /untouched template placeholder/);
+
+    const denyPsEnv = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "$env:TLX_USER='bob'; node .trellis/bin/cli.js task start shared-slug" },
+      },
+    });
+    assert.equal(denyPsEnv.decision, "deny");
+    assert.match(denyPsEnv.reason || "", /untouched template placeholder/);
+
+    // 4. Invalid explicit `--user` fails closed instead of fail-open
+    const denyBadUser = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'node .trellis/bin/cli.js task start shared-slug --user "!!!"' },
+      },
+    });
+    assert.equal(denyBadUser.decision, "deny");
+    assert.match(denyBadUser.reason || "", /Invalid user/);
+
+    // 5. Compound `task start <already-building> && task start <still-planning>` must still catch the second start
+    startTask(repo, "alice/shared-slug", { sessionId: "sess-alice", owner: "alice" });
+    const denySecondStart = handlePreToolUse(repo, {
+      conversationId: "sess-charlie",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: {
+          CommandLine:
+            "node .trellis/bin/cli.js task start alice/shared-slug && node .trellis/bin/cli.js task start bob/shared-slug",
+        },
+      },
+    });
+    assert.equal(denySecondStart.decision, "deny");
+    assert.match(denySecondStart.reason || "", /untouched template placeholder/);
+
+    // 6. Redirections, non-normalized cli.js paths, and Node value flags MUST NOT bypass same-turn plan-start gate
+    const boundTask = createTask(repo, "bound-plan", "Bound Plan", "sess-redir", "charlie");
+    fs.writeFileSync(path.join(boundTask.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
+    handlePreInvocation(repo, { conversationId: "sess-redir", cwd: repo, lastUserInput: "turn 1" });
+    const redirSessPath = path.join(repo, ".trellis/.runtime/sessions/sess-redir.json");
+    const redirSess = JSON.parse(fs.readFileSync(redirSessPath, "utf8")) as Record<string, unknown>;
+    redirSess.planWrittenTurn = 1;
+    fs.writeFileSync(redirSessPath, JSON.stringify(redirSess, null, 2), "utf8");
+    for (const bypassCmd of [
+      "node .trellis/bin/cli.js task start 2>&1",
+      "node .trellis/bin/cli.js task start > /dev/null",
+      'node .trellis/bin/cli.js task start --foo="a b" bound-plan',
+      "node .trellis/bin/./cli.js task start bound-plan",
+      "node .trellis/bin/../bin/cli.js task start bound-plan",
+      "node --disable-warning ExperimentalWarning .trellis/bin/cli.js task start bound-plan",
+    ]) {
+      const denied = handlePreToolUse(repo, {
+        conversationId: "sess-redir",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: bypassCmd } },
+      });
+      assert.equal(denied.decision, "deny", `plan-start gate must block: ${bypassCmd}`);
+      assert.match(denied.reason || "", /same turn/);
+    }
+
+    // 7. Explicit TLX_USER="" / unset TLX_USER must shadow parent process.env.TLX_USER (resolving bob, not building alice)
+    fs.writeFileSync(path.join(repo, ".trellis/.runtime/user"), "bob\n", "utf8");
+    process.env.TLX_USER = "alice"; // alice/shared-slug is already building; bob/shared-slug is planning (untouched placeholder)
+    for (const clearCmd of [
+      'TLX_USER="" node .trellis/bin/cli.js task start shared-slug',
+      "unset TLX_USER; node .trellis/bin/cli.js task start shared-slug",
+      "$env:TLX_USER=$null; node .trellis/bin/cli.js task start shared-slug",
+    ]) {
+      const deniedCleared = handlePreToolUse(repo, {
+        conversationId: "sess-charlie",
+        cwd: repo,
+        toolCall: { name: "run_command", args: { CommandLine: clearCmd } },
+      });
+      assert.equal(deniedCleared.decision, "deny", `cleared TLX_USER must fall back to local user bob: ${clearCmd}`);
+      assert.match(deniedCleared.reason || "", /untouched template placeholder/);
+    }
+  } finally {
+    if (prevEnvUser === undefined) delete process.env.TLX_USER;
+    else process.env.TLX_USER = prevEnvUser;
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

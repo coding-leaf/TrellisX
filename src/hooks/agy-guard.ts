@@ -1,20 +1,18 @@
 import path from "node:path";
-import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix, repoCliCommand } from "../core/paths.js";
+import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix } from "../core/paths.js";
 import {
   analyzeShellWrite,
   isChainedTaskCreateAndStart,
   isGitMutationCommand,
   matchSubagentForbiddenTaskCommand,
-  parseTlxTaskStartSlug,
+  parseTlxTaskStarts,
+  type ParsedTaskStart,
 } from "./shell.js";
 
 /**
- * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
- * Pure leaf policy module: MUST NOT import `task.ts`, `session.ts`, or `templates/content.ts`.
+ * Pure in-memory leaf policy module: MUST NOT perform disk/process I/O or import
+ * `task.ts`, `session.ts`, `agy.ts`, or `templates/content.ts`.
  */
-export const AGY_PRE_TOOL_USE_MATCHER =
-  ".*(edit|write|replace|create|delete|patch|command|bash|swarm|subagent|run_workflow).*";
-
 export type AgyToolKind = "file-write" | "command" | "swarm" | "subagent" | "workflow" | "other";
 
 export type WriteGuardMode = "cold-start" | "planning-main" | "planning-child";
@@ -23,10 +21,10 @@ export interface WriteGuard {
   mode: WriteGuardMode;
   isChild: boolean;
   allowedAbsDirs: string[];
-  cliCmd?: string;
+  cliCmd?: string | (() => string);
   taskSlug?: string;
   taskRelDir?: string;
-  buildingSlugs?: string[];
+  buildingSlugs?: string[] | (() => string[]);
 }
 
 export interface WriteGuardContext {
@@ -34,7 +32,8 @@ export interface WriteGuardContext {
   isChild: boolean;
   activeTask: { slug: string; relDir: string; status: string } | null;
   coldStartLocked: boolean;
-  buildingSlugs?: string[];
+  cliCmd?: string | (() => string);
+  buildingSlugs?: string[] | (() => string[]);
 }
 
 export interface FileWriteEvalResult {
@@ -63,6 +62,10 @@ export interface PlanStartTaskSnapshot {
   status: string;
   isPlaceholderUntouched: boolean;
 }
+
+export type PlanStartTargetResolution =
+  | { ok: true; task: PlanStartTaskSnapshot | null }
+  | { ok: false; reason: string };
 
 export function classifyAgyTool(rawToolName: unknown): AgyToolKind {
   const toolName = String(rawToolName || "").trim().toLowerCase();
@@ -112,15 +115,24 @@ export function isRepoCodeFileTarget(repoRoot: string, rawTarget: string, baseCw
   return !isPathInside(trellisAbs, absTarget);
 }
 
+function resolveCliCmd(cliCmd?: string | (() => string)): string {
+  if (typeof cliCmd === "function") return cliCmd() || "tlx";
+  return cliCmd || "tlx";
+}
+
+function resolveBuildingSlugs(buildingSlugs?: string[] | (() => string[])): string[] {
+  if (typeof buildingSlugs === "function") return buildingSlugs();
+  return buildingSlugs ?? [];
+}
+
 export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
-  const cliCmd = repoCliCommand(ctx.repoRoot);
   if (ctx.activeTask && ctx.activeTask.status === "planning") {
     if (ctx.isChild) {
       return {
         mode: "planning-child",
         isChild: true,
         allowedAbsDirs: [path.resolve(ctx.repoRoot, ctx.activeTask.relDir, "research")],
-        cliCmd,
+        cliCmd: ctx.cliCmd,
         taskSlug: ctx.activeTask.slug,
         taskRelDir: ctx.activeTask.relDir,
       };
@@ -132,7 +144,7 @@ export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
         path.resolve(ctx.repoRoot, ctx.activeTask.relDir),
         path.resolve(ctx.repoRoot, DIR_TRELLIS, DIR_RUNTIME),
       ],
-      cliCmd,
+      cliCmd: ctx.cliCmd,
       taskSlug: ctx.activeTask.slug,
       taskRelDir: ctx.activeTask.relDir,
     };
@@ -143,8 +155,8 @@ export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
       mode: "cold-start",
       isChild: ctx.isChild,
       allowedAbsDirs: [path.resolve(ctx.repoRoot, DIR_TRELLIS)],
-      cliCmd,
-      buildingSlugs: ctx.buildingSlugs ?? [],
+      cliCmd: ctx.cliCmd,
+      buildingSlugs: ctx.buildingSlugs,
     };
   }
 
@@ -160,9 +172,9 @@ export function buildWriteGuardDenyReason(
   targetDesc: string,
   verb: "editing" | "executing" | "launching" = "editing",
 ): string {
-  const cli = guard.cliCmd || "tlx";
+  const cli = resolveCliCmd(guard.cliCmd);
   if (guard.mode === "cold-start") {
-    const buildingSlugs = guard.buildingSlugs ?? [];
+    const buildingSlugs = resolveBuildingSlugs(guard.buildingSlugs);
     const resumeHint =
       buildingSlugs.length > 0
         ? ` If resuming an existing task (${buildingSlugs.join(", ")}), run \`${cli} task use <slug>\` first to unlock immediately.`
@@ -235,42 +247,54 @@ export function evaluateFileWrite(params: {
 
 export function evaluatePlanStartCommand(params: {
   cmd: string;
-  resolveTargetTask: (slug?: string) => PlanStartTaskSnapshot | null;
+  resolveTargetTask: (target: ParsedTaskStart) => PlanStartTargetResolution;
   turnSeq: number;
   planWrittenTurn: number | null;
+  cliCmd?: string | (() => string);
 }): { decision: "allow" | "deny"; reason?: string } {
-  const { cmd, resolveTargetTask, turnSeq, planWrittenTurn } = params;
-  const startInfo = parseTlxTaskStartSlug(cmd);
-  if (!startInfo.isStart) {
+  const { cmd, resolveTargetTask, turnSeq, planWrittenTurn, cliCmd } = params;
+  const startInfos = parseTlxTaskStarts(cmd);
+  if (startInfos.length === 0) {
     return { decision: "allow" };
   }
 
   if (isChainedTaskCreateAndStart(cmd)) {
+    const cli = resolveCliCmd(cliCmd);
     return {
       decision: "deny",
       reason:
-        "[tlx plan gate] Cannot chain `tlx task create` and `tlx task start` in the same command. " +
-        "Fill in plan.md, present it to the user, and wait for explicit approval in the next user turn.",
+        `[tlx plan gate] Cannot chain \`${cli} task create\` and \`${cli} task start\` in the same command. ` +
+        `Fill in plan.md, present it to the user, and wait for explicit approval in the next user turn.`,
     };
   }
 
-  const targetTask = resolveTargetTask(startInfo.slug);
-  if (targetTask && targetTask.status === "planning") {
-    if (targetTask.isPlaceholderUntouched) {
+  for (const startInfo of startInfos) {
+    const resolved = resolveTargetTask(startInfo);
+    if (!resolved.ok) {
       return {
         decision: "deny",
-        reason:
-          `[tlx plan gate] Cannot start "${targetTask.slug}": ${targetTask.relDir}/plan.md still contains the untouched template placeholder. ` +
-          `Fill in plan.md, present it to the user, and wait for approval in the next turn.`,
+        reason: `[tlx plan gate] ${resolved.reason}`,
       };
     }
-    if (turnSeq > 0 && planWrittenTurn !== null && planWrittenTurn >= turnSeq) {
-      return {
-        decision: "deny",
-        reason:
-          `[tlx plan gate] Cannot run \`tlx task start\` in the same turn that created or modified plan.md (turn ${turnSeq}). ` +
-          `Present plan.md to the user and wait for explicit approval in the next user turn.`,
-      };
+    const targetTask = resolved.task;
+    if (targetTask && targetTask.status === "planning") {
+      if (targetTask.isPlaceholderUntouched) {
+        return {
+          decision: "deny",
+          reason:
+            `[tlx plan gate] Cannot start "${targetTask.slug}": ${targetTask.relDir}/plan.md still contains the untouched template placeholder. ` +
+            `Fill in plan.md, present it to the user, and wait for approval in the next turn.`,
+        };
+      }
+      if (turnSeq > 0 && planWrittenTurn !== null && planWrittenTurn >= turnSeq) {
+        const cli = resolveCliCmd(cliCmd);
+        return {
+          decision: "deny",
+          reason:
+            `[tlx plan gate] Cannot run \`${cli} task start\` in the same turn that created or modified plan.md (turn ${turnSeq}). ` +
+            `Present plan.md to the user and wait for explicit approval in the next user turn.`,
+        };
+      }
     }
   }
 
@@ -401,13 +425,17 @@ export function evaluateWorkflow(guard: WriteGuard | null): { decision: "allow" 
   return { decision: "allow" };
 }
 
-export function evaluateSubagentTaskCommand(cmd: string): { decision: "allow" | "deny"; reason?: string } {
+export function evaluateSubagentTaskCommand(
+  cmd: string,
+  cliCmd?: string | (() => string),
+): { decision: "allow" | "deny"; reason?: string } {
   const sub = matchSubagentForbiddenTaskCommand(cmd);
   if (sub) {
+    const cli = resolveCliCmd(cliCmd);
     return {
       decision: "deny",
       reason:
-        `[tlx subagent gate] Subagent/worker sessions cannot run \`tlx task ${sub}\`. ` +
+        `[tlx subagent gate] Subagent/worker sessions cannot run \`${cli} task ${sub}\`. ` +
         `Task lifecycle transitions (create/use/start/archive) must be executed by the main session.`,
     };
   }

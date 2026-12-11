@@ -9,7 +9,7 @@ import {
   listTrackedAndUntrackedFiles,
 } from "./git.js";
 import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
-import { DIR_TRELLIS, readJson, relPosix, toPosix, writeJsonAtomic } from "./paths.js";
+import { DIR_TRELLIS, readJson, relPosix, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 
 export interface SpecDoc {
   relPath: string;
@@ -539,7 +539,7 @@ export interface AckSpecResult {
 
 export function ackSpecs(repoRoot: string, specArgs: string[]): AckSpecResult[] {
   if (specArgs.length === 0) {
-    throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
+    throw new Error(`Usage: ${repoCliCommand(repoRoot)} spec ack <spec-path> [spec-path...]`);
   }
 
   const specs = discoverSpecs(repoRoot);

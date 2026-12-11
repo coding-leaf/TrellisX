@@ -12,8 +12,6 @@ import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
 export interface InitOptions {
   force?: boolean;
   minimal?: boolean;
-  /** @deprecated Default init already installs full standalone + AGY suite unless `minimal: true`. */
-  withAgy?: boolean;
 }
 
 export interface InitResult {

@@ -16,7 +16,13 @@ export function sanitizeUserId(raw) {
     }
     return cleaned;
 }
-function normalizeAutoUserId(raw) {
+export class InvalidUserError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "InvalidUserError";
+    }
+}
+export function normalizeEnvUserId(raw) {
     const cleaned = sanitizeUserId(raw);
     if (!cleaned)
         return null;
@@ -25,10 +31,10 @@ function normalizeAutoUserId(raw) {
 export function validateExplicitUserId(raw) {
     const cleaned = sanitizeUserId(raw);
     if (!cleaned) {
-        throw new Error(`Invalid user "${raw}". Use ASCII letters, digits, '-' or '_' (e.g. "alice", "coding-leaf").`);
+        throw new InvalidUserError(`Invalid user "${raw}". Use ASCII letters, digits, '-' or '_' (e.g. "alice", "coding-leaf").`);
     }
     if (RESERVED_USER_IDS.has(cleaned)) {
-        throw new Error(`User "${cleaned}" is reserved (conflicts with .trellis/tasks/archive/). Choose another name.`);
+        throw new InvalidUserError(`User "${cleaned}" is reserved (conflicts with .trellis/tasks/archive/). Choose another name.`);
     }
     return cleaned;
 }
@@ -41,7 +47,7 @@ export function readLocalUser(repoRoot) {
         if (!fs.existsSync(fp))
             return null;
         const raw = fs.readFileSync(fp, "utf8");
-        return normalizeAutoUserId(raw);
+        return normalizeEnvUserId(raw);
     }
     catch {
         return null;
@@ -61,15 +67,17 @@ export function clearLocalUser(repoRoot) {
     fs.rmSync(fp, { force: true });
     return true;
 }
-export function resolveUser(repoRoot, explicit) {
+export function resolveUser(repoRoot, explicit, options = {}) {
     if (typeof explicit === "string" && explicit.trim()) {
         return { user: validateExplicitUserId(explicit), source: "flag" };
     }
-    const envRaw = process.env.TLX_USER;
-    if (typeof envRaw === "string" && envRaw.trim()) {
-        const envUser = normalizeAutoUserId(envRaw);
-        if (envUser)
-            return { user: envUser, source: "env" };
+    if (!options.ignoreEnv) {
+        const envRaw = process.env.TLX_USER;
+        if (typeof envRaw === "string" && envRaw.trim()) {
+            const envUser = normalizeEnvUserId(envRaw);
+            if (envUser)
+                return { user: envUser, source: "env" };
+        }
     }
     const localUser = readLocalUser(repoRoot);
     if (localUser) {
@@ -77,19 +85,19 @@ export function resolveUser(repoRoot, explicit) {
     }
     const gitName = runGit(repoRoot, ["config", "user.name"]);
     if (gitName.ok && gitName.stdout.trim()) {
-        const fromName = normalizeAutoUserId(gitName.stdout);
+        const fromName = normalizeEnvUserId(gitName.stdout);
         if (fromName)
             return { user: fromName, source: "git" };
     }
     const gitEmail = runGit(repoRoot, ["config", "user.email"]);
     if (gitEmail.ok && gitEmail.stdout.trim()) {
         const localPart = gitEmail.stdout.trim().split("@")[0] ?? "";
-        const fromEmail = normalizeAutoUserId(localPart);
+        const fromEmail = normalizeEnvUserId(localPart);
         if (fromEmail)
             return { user: fromEmail, source: "git" };
     }
     try {
-        const osUser = normalizeAutoUserId(os.userInfo().username);
+        const osUser = normalizeEnvUserId(os.userInfo().username);
         if (osUser)
             return { user: osUser, source: "os" };
     }

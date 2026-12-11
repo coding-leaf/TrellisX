@@ -13,7 +13,7 @@ export interface ShellWriteAnalysis {
 }
 
 const NULL_SINK_RE = /^(?:\/dev\/null|nul|\$null)$/i;
-const LEADING_ENV_ASSIGN_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)+/;
+const SINGLE_LEADING_ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(?:'([^']*)'|"([^"]*)"|(\S*))\s+/;
 const INLINE_WRITE_PATTERN_RE =
   /(?:\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bcreateWriteStream\b|\bwrite_text\b|\bwrite_bytes\b|\bopen(?:Sync)?\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtUs]*[wax+][rbtUxwas+]*['"])/i;
 const PIPED_INTERPRETER_RE = /\|\s*(?:node|python|python3|py)\b/i;
@@ -95,9 +95,21 @@ export function splitShellSegments(cmd: string): string[] {
       cur = "";
       continue;
     }
-    if (ch === "&" && cmd[i + 1] === "&") {
-      i += 1;
-      if (cur.trim()) segments.push(cur.trim());
+    if (ch === "&") {
+      if (cmd[i + 1] === "&") {
+        i += 1;
+        if (cur.trim()) segments.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      const prev = i > 0 ? cmd[i - 1] : "";
+      const next = cmd[i + 1] ?? "";
+      // Preserve redirections (`2>&1`, `>&2`, `<&0`, `&>`) and leading PowerShell call operator (`& "cmd"`)
+      if (prev === ">" || prev === "<" || next === ">" || !cur.trim()) {
+        cur += ch;
+        continue;
+      }
+      segments.push(cur.trim());
       cur = "";
       continue;
     }
@@ -107,18 +119,79 @@ export function splitShellSegments(cmd: string): string[] {
   return segments;
 }
 
-export function tokenizeShellArgs(segment: string): string[] {
-  const tokens: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(segment)) !== null) {
-    tokens.push(m[1] ?? m[2] ?? m[3]);
+interface ShellToken {
+  value: string;
+  quoted: boolean;
+  startsQuoted: boolean;
+}
+
+function tokenizeShellArgsWithMeta(segment: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let i = 0;
+  while (i < segment.length) {
+    while (i < segment.length && /\s/.test(segment[i])) i += 1;
+    if (i >= segment.length) break;
+    let value = "";
+    let quoted = false;
+    const startsQuoted = segment[i] === "'" || segment[i] === '"';
+    while (i < segment.length && !/\s/.test(segment[i])) {
+      const ch = segment[i];
+      if (ch === "'" || ch === '"') {
+        quoted = true;
+        const q = ch;
+        i += 1;
+        while (i < segment.length && segment[i] !== q) {
+          if (q === '"' && segment[i] === "\\" && segment[i + 1] === '"') {
+            value += '"';
+            i += 2;
+            continue;
+          }
+          value += segment[i];
+          i += 1;
+        }
+        if (i < segment.length && segment[i] === q) i += 1;
+      } else {
+        value += ch;
+        i += 1;
+      }
+    }
+    tokens.push({ value, quoted, startsQuoted });
   }
   return tokens;
 }
 
+export function tokenizeShellArgs(segment: string): string[] {
+  return tokenizeShellArgsWithMeta(segment).map((t) => t.value);
+}
+
+function parseLeadingEnvAssignments(rawSeg: string): {
+  rest: string;
+  envUser?: string;
+  clearedEnvUser: boolean;
+} {
+  let cur = rawSeg.trimStart();
+  let envUser: string | undefined;
+  let clearedEnvUser = false;
+  while (true) {
+    const m = cur.match(SINGLE_LEADING_ENV_ASSIGN_RE);
+    if (!m) break;
+    if (m[1] === "TLX_USER") {
+      const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (val) {
+        envUser = val;
+        clearedEnvUser = false;
+      } else {
+        envUser = undefined;
+        clearedEnvUser = true;
+      }
+    }
+    cur = cur.slice(m[0].length);
+  }
+  return { rest: cur.trim(), envUser, clearedEnvUser };
+}
+
 function stripLeadingEnvAssignments(rawSeg: string): string {
-  return rawSeg.replace(LEADING_ENV_ASSIGN_RE, "").trim();
+  return parseLeadingEnvAssignments(rawSeg).rest;
 }
 
 function extractUnquotedRedirectTargets(seg: string): string[] {
@@ -273,65 +346,392 @@ export function isGitMutationCommand(cmd: string): boolean {
 }
 
 const SUBAGENT_FORBIDDEN_TASK_SUB_RE = /^(create|use|start|archive)$/i;
-const CMD_WRAPPER_TOKEN_RE = /^(?:npx|pnpx|exec|sudo|command|env|\/c|-c|&)$/i;
-const SHELL_INLINE_FLAG_RE = /^(?:-c|\/c|-command)$/i;
-const CLI_JS_SCRIPT_RE = /(?:^|[\\/])cli\.js$/i;
+const CMD_WRAPPER_TOKEN_RE = /^(?:npx|pnpx|exec|sudo|command|&)$/i;
+const SHELL_EXEC_BIN_RE = /^(?:sh|bash|zsh|dash|ash|ksh|cmd(?:\.exe)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)$/i;
+const WINDOWS_SHELL_BIN_RE = /^(?:cmd|pwsh|powershell)(?:\.exe)?$/i;
+const PWSH_VALUE_FLAGS = new Set([
+  "-executionpolicy",
+  "-ep",
+  "-windowstyle",
+  "-w",
+  "-workingdirectory",
+  "-wd",
+  "-configurationname",
+  "-inputformat",
+  "-outputformat",
+  "-settingsfile",
+]);
+const SHELL_INLINE_FLAG_RE = /^(?:-[a-z]*c|\/c|-command)$/i;
+const CLI_JS_SCRIPT_RE = /(?:^|\/)(?:\.trellis\/bin|trellisx\/dist)\/cli\.js$/i;
 const BRIDGEABLE_SUBCMD_RE = /^(?:task|spec|diff-tests)$/i;
+const ENV_ASSIGN_TOKEN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const REDIRECT_SELF_CONTAINED_RE = /^(?:\d+|\*)?(?:>&\d+|&>>?\S+|>>?\S+|<<?\S+)$/;
+const REDIRECT_OPERATOR_RE = /^(?:\d+|\*)?(?:>>?|<<?|<&|>&|&>>?)$/;
+const NODE_INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--check", "--run"]);
+const NODE_VALUE_FLAGS = new Set([
+  "--allow-fs-read",
+  "--allow-fs-write",
+  "--build-snapshot-config",
+  "--conditions",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--diagnostic-dir",
+  "--disable-proto",
+  "--disable-warning",
+  "--dns-result-order",
+  "--env-file",
+  "--env-file-if-exists",
+  "--experimental-config-file",
+  "--experimental-default-type",
+  "--experimental-loader",
+  "--experimental-policy",
+  "--experimental-sea-config",
+  "--experimental-test-isolation",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--heapsnapshot-near-heap-limit",
+  "--heapsnapshot-signal",
+  "--icu-data-dir",
+  "--import",
+  "--input-type",
+  "--inspect-port",
+  "--inspect-publish-uid",
+  "--loader",
+  "--localstorage-file",
+  "--max-http-header-size",
+  "--max-old-space-size-percentage",
+  "--network-family-autoselection-attempt-timeout",
+  "--openssl-config",
+  "--policy-integrity",
+  "--redirect-warnings",
+  "--report-dir",
+  "--report-directory",
+  "--report-filename",
+  "--report-signal",
+  "-r",
+  "--require",
+  "--secure-heap",
+  "--secure-heap-min",
+  "--snapshot-blob",
+  "--test-concurrency",
+  "--test-coverage-branches",
+  "--test-coverage-exclude",
+  "--test-coverage-functions",
+  "--test-coverage-include",
+  "--test-coverage-lines",
+  "--test-name-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-shard",
+  "--test-skip-pattern",
+  "--test-timeout",
+  "--title",
+  "--tls-cipher-list",
+  "--tls-keylog",
+  "--trace-event-categories",
+  "--trace-event-file-pattern",
+  "--trace-require-module",
+  "--unhandled-rejections",
+  "--use-largepages",
+  "--v8-pool-size",
+  "--watch-kill-signal",
+  "--watch-path",
+]);
 
-function extractTlxInvocationsFromSegment(rawSeg: string, depth: number = 0): string[][] {
-  if (depth > 2) return [];
-  const seg = stripLeadingEnvAssignments(rawSeg);
-  if (!seg) return [];
-  const tokens = tokenizeShellArgs(seg);
-  const found: string[][] = [];
+interface EnvUserState {
+  value?: string;
+  cleared: boolean;
+}
 
+interface TlxInvocation {
+  args: string[];
+  envUser?: string;
+  envUserCleared?: boolean;
+}
+
+export interface ParsedTaskStart {
+  slug?: string;
+  owner?: string;
+  envUser?: string;
+  envUserCleared?: boolean;
+}
+
+function stripShellRedirectionArgs(tokens: ShellToken[]): string[] {
+  const out: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
-    const bin = tokens[i].toLowerCase();
-    if (SHELL_INLINE_FLAG_RE.test(bin) && i + 1 < tokens.length && /\s/.test(tokens[i + 1])) {
-      for (const innerSeg of splitShellSegments(tokens[i + 1])) {
-        found.push(...extractTlxInvocationsFromSegment(innerSeg, depth + 1));
+    const tok = tokens[i];
+    if (!tok.startsQuoted) {
+      if (REDIRECT_SELF_CONTAINED_RE.test(tok.value)) continue;
+      if (REDIRECT_OPERATOR_RE.test(tok.value)) {
+        i += 1;
+        continue;
       }
+    }
+    out.push(tok.value);
+  }
+  return out;
+}
+
+function normalizePosixScriptPath(raw: string): string {
+  return path.posix.normalize(raw.replace(/\\/g, "/"));
+}
+
+function executableBaseName(raw: string): string {
+  return path.posix.basename(raw.replace(/\\/g, "/")).toLowerCase();
+}
+
+function applySegmentEnvUser(seg: string, current: EnvUserState): EnvUserState {
+  const trimmed = seg.trim();
+  if (!trimmed) return current;
+
+  if (/^unset\s+.*\bTLX_USER\b/.test(trimmed) || /^remove-item\s+env:[\\/]?TLX_USER\b/i.test(trimmed)) {
+    return { value: undefined, cleared: true };
+  }
+
+  const psMatch = trimmed.match(/^\$env:TLX_USER\s*=\s*(?:'([^']*)'|"([^"]*)"|([^\s;]+))$/i);
+  if (psMatch) {
+    const val = (psMatch[1] ?? psMatch[2] ?? psMatch[3] ?? "").trim();
+    return !val || /^\$null$/i.test(val)
+      ? { value: undefined, cleared: true }
+      : { value: val, cleared: false };
+  }
+
+  const cmdSetMatch = trimmed.match(/^set\s+(?:"TLX_USER=([^"]*)"|TLX_USER=(.*))$/i);
+  if (cmdSetMatch) {
+    const val = (cmdSetMatch[1] ?? cmdSetMatch[2] ?? "").trim();
+    return val ? { value: val, cleared: false } : { value: undefined, cleared: true };
+  }
+
+  const exportMatch = trimmed.match(/^export\s+(.+)$/);
+  if (exportMatch) {
+    let next = current;
+    const assignRe = /([A-Za-z_][A-Za-z0-9_]*)=(?:'([^']*)'|"([^"]*)"|(\S*))/g;
+    let m: RegExpExecArray | null;
+    while ((m = assignRe.exec(exportMatch[1])) !== null) {
+      if (m[1] === "TLX_USER") {
+        const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+        next = val ? { value: val, cleared: false } : { value: undefined, cleared: true };
+      }
+    }
+    return next;
+  }
+
+  return current;
+}
+
+function findNodeScriptArgIndex(tokens: ShellToken[], nodeIdx: number): number {
+  for (let j = nodeIdx + 1; j < tokens.length; j += 1) {
+    const tok = tokens[j].value;
+    if (tok === "--") {
+      return j + 1 < tokens.length ? j + 1 : -1;
+    }
+    if (!tok.startsWith("-")) {
+      return j;
+    }
+    if (tok === "-C") {
+      j += 1;
+      continue;
+    }
+    const lower = tok.toLowerCase();
+    const flagName = lower.split("=", 1)[0];
+    if (NODE_INLINE_FLAGS.has(flagName)) {
+      return -1;
+    }
+    if (!tok.includes("=") && NODE_VALUE_FLAGS.has(flagName)) {
+      j += 1;
+    }
+  }
+  return -1;
+}
+
+function extractTlxInvocationsFromSegment(
+  rawSeg: string,
+  depth: number = 0,
+  inheritedEnv: EnvUserState = { cleared: false },
+): TlxInvocation[] {
+  if (depth > 2) return [];
+  const { rest: seg, envUser: leadingEnvUser, clearedEnvUser } = parseLeadingEnvAssignments(rawSeg);
+  if (!seg) return [];
+  let envState: EnvUserState = clearedEnvUser
+    ? { value: undefined, cleared: true }
+    : leadingEnvUser !== undefined
+      ? { value: leadingEnvUser, cleared: false }
+      : inheritedEnv;
+  const tokens = tokenizeShellArgsWithMeta(seg);
+  const found: TlxInvocation[] = [];
+  let inEnv = false;
+
+  outer: for (let i = 0; i < tokens.length; i += 1) {
+    const rawTok = tokens[i].value;
+    const binBase = executableBaseName(rawTok);
+
+    if (binBase === "env" && !inEnv) {
+      inEnv = true;
       continue;
     }
 
-    if (bin === "tlx" || bin === "tlx.cmd") {
-      if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) {
-        found.push(tokens.slice(i + 1));
+    if (inEnv) {
+      if (rawTok === "-i" || rawTok === "--ignore-environment") {
+        envState = { value: undefined, cleared: true };
+        continue;
       }
+      if (rawTok === "-u" || rawTok === "--unset" || rawTok === "-C" || rawTok === "--chdir") {
+        if ((rawTok === "-u" || rawTok === "--unset") && tokens[i + 1]?.value === "TLX_USER") {
+          envState = { value: undefined, cleared: true };
+        }
+        i += 1;
+        continue;
+      }
+      if (rawTok.startsWith("--unset=")) {
+        if (rawTok.slice(8) === "TLX_USER") {
+          envState = { value: undefined, cleared: true };
+        }
+        continue;
+      }
+      if (rawTok.startsWith("-")) {
+        continue;
+      }
+      const envAssign = rawTok.match(ENV_ASSIGN_TOKEN_RE);
+      if (envAssign) {
+        if (envAssign[1] === "TLX_USER") {
+          const val = envAssign[2].trim();
+          envState = val ? { value: val, cleared: false } : { value: undefined, cleared: true };
+        }
+        continue;
+      }
+      inEnv = false;
+    }
+
+    // Handle inline env assignments after wrappers like `sudo TLX_USER=bob ...`
+    if (!tokens[i].startsQuoted) {
+      const envAssign = rawTok.match(ENV_ASSIGN_TOKEN_RE);
+      if (envAssign) {
+        if (envAssign[1] === "TLX_USER") {
+          const val = envAssign[2].trim();
+          envState = val ? { value: val, cleared: false } : { value: undefined, cleared: true };
+        }
+        continue;
+      }
+    }
+
+    if (binBase === "pnpm" && tokens[i + 1]?.value.toLowerCase() === "exec") {
+      i += 1;
       continue;
     }
 
-    if (/^node(?:\.exe)?$/i.test(bin) && i + 1 < tokens.length && CLI_JS_SCRIPT_RE.test(tokens[i + 1])) {
-      if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) {
-        found.push(tokens.slice(i + 2));
-      }
+    if (CMD_WRAPPER_TOKEN_RE.test(binBase)) {
+      continue;
     }
+
+    if (SHELL_EXEC_BIN_RE.test(binBase)) {
+      const isWinShell = WINDOWS_SHELL_BIN_RE.test(binBase);
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        const flagTok = tokens[j].value;
+        if (SHELL_INLINE_FLAG_RE.test(flagTok) && j + 1 < tokens.length) {
+          const scriptBody = tokens[j + 1].value;
+          if (/\s/.test(scriptBody)) {
+            found.push(...collectTlxInvocations(scriptBody, depth + 1, envState));
+            break;
+          }
+          if (isWinShell) {
+            i = j;
+            continue outer;
+          }
+          break;
+        }
+        if (isWinShell && PWSH_VALUE_FLAGS.has(flagTok.toLowerCase()) && j + 1 < tokens.length) {
+          j += 1;
+          continue;
+        }
+        if (!flagTok.startsWith("-") && !flagTok.startsWith("/")) {
+          break;
+        }
+      }
+      break;
+    }
+
+    if (binBase === "tlx" || binBase === "tlx.cmd" || binBase === "tlx.ps1") {
+      found.push({
+        args: stripShellRedirectionArgs(tokens.slice(i + 1)),
+        ...(envState.value ? { envUser: envState.value } : {}),
+        ...(envState.cleared ? { envUserCleared: true } : {}),
+      });
+      break;
+    }
+
+    if (binBase === "node" || binBase === "node.exe") {
+      const scriptIdx = findNodeScriptArgIndex(tokens, i);
+      if (scriptIdx !== -1 && CLI_JS_SCRIPT_RE.test(normalizePosixScriptPath(tokens[scriptIdx].value))) {
+        found.push({
+          args: stripShellRedirectionArgs(tokens.slice(scriptIdx + 1)),
+          ...(envState.value ? { envUser: envState.value } : {}),
+          ...(envState.cleared ? { envUserCleared: true } : {}),
+        });
+      }
+      break;
+    }
+
+    break;
   }
 
   return found;
 }
 
-function collectTlxInvocations(cmd: string): string[][] {
-  const out: string[][] = [];
+function collectTlxInvocations(
+  cmd: string,
+  depth: number = 0,
+  initialEnv: EnvUserState = { cleared: false },
+): TlxInvocation[] {
+  const out: TlxInvocation[] = [];
+  let carriedEnv: EnvUserState = initialEnv;
   for (const seg of splitShellSegments(cmd)) {
-    out.push(...extractTlxInvocationsFromSegment(seg));
+    carriedEnv = applySegmentEnvUser(seg, carriedEnv);
+    out.push(...extractTlxInvocationsFromSegment(seg, depth, carriedEnv));
   }
   return out;
 }
 
-export function parseTlxTaskStartSlug(cmd: string): { isStart: boolean; slug?: string } {
-  for (const args of collectTlxInvocations(cmd)) {
+export function parseTlxTaskStarts(cmd: string): ParsedTaskStart[] {
+  const out: ParsedTaskStart[] = [];
+  for (const { args, envUser, envUserCleared } of collectTlxInvocations(cmd)) {
     if (args[0]?.toLowerCase() !== "task" || args[1]?.toLowerCase() !== "start") continue;
     const tail = args.slice(2);
-    if (tail.length === 0) return { isStart: true };
-    const { positional } = parseFlags(tail);
-    return positional[0] ? { isStart: true, slug: positional[0] } : { isStart: true };
+    const { positional, flags } = tail.length > 0 ? parseFlags(tail) : { positional: [], flags: {} };
+    const slug = positional[0];
+    const owner = typeof flags.user === "string" && flags.user.trim() ? flags.user.trim() : undefined;
+    out.push({
+      ...(slug ? { slug } : {}),
+      ...(owner ? { owner } : {}),
+      ...(envUser ? { envUser } : {}),
+      ...(envUserCleared ? { envUserCleared: true } : {}),
+    });
   }
-  return { isStart: false };
+  return out;
+}
+
+export function parseTlxTaskStartSlug(cmd: string): {
+  isStart: boolean;
+  slug?: string;
+  owner?: string;
+  envUser?: string;
+  envUserCleared?: boolean;
+} {
+  const starts = parseTlxTaskStarts(cmd);
+  if (starts.length === 0) return { isStart: false };
+  const first = starts[0];
+  return {
+    isStart: true,
+    ...(first.slug ? { slug: first.slug } : {}),
+    ...(first.owner ? { owner: first.owner } : {}),
+    ...(first.envUser ? { envUser: first.envUser } : {}),
+    ...(first.envUserCleared ? { envUserCleared: true } : {}),
+  };
 }
 
 export function isChainedTaskCreateAndStart(cmd: string): boolean {
-  for (const args of collectTlxInvocations(cmd)) {
+  for (const { args } of collectTlxInvocations(cmd)) {
     if (args[0]?.toLowerCase() === "task" && args[1]?.toLowerCase() === "create") {
       return true;
     }
@@ -340,7 +740,7 @@ export function isChainedTaskCreateAndStart(cmd: string): boolean {
 }
 
 export function matchSubagentForbiddenTaskCommand(cmd: string): string | null {
-  for (const args of collectTlxInvocations(cmd)) {
+  for (const { args } of collectTlxInvocations(cmd)) {
     if (args[0]?.toLowerCase() !== "task" || !args[1]) continue;
     if (SUBAGENT_FORBIDDEN_TASK_SUB_RE.test(args[1])) {
       return args[1].toLowerCase();
@@ -351,7 +751,7 @@ export function matchSubagentForbiddenTaskCommand(cmd: string): string | null {
 
 export function shouldBridgeSessionCommand(cmd: string): boolean {
   if (cmd.includes("TLX_SESSION_ID")) return false;
-  for (const args of collectTlxInvocations(cmd)) {
+  for (const { args } of collectTlxInvocations(cmd)) {
     if (args[0] && BRIDGEABLE_SUBCMD_RE.test(args[0])) {
       return true;
     }

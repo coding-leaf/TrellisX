@@ -16,14 +16,20 @@ import { ackSpec } from "../src/core/spec.js";
 import { createTask, startTask } from "../src/core/task.js";
 import { handlePreInvocation, handlePreToolUse, handleStop } from "../src/hooks/agy.js";
 import {
-  AGY_PRE_TOOL_USE_MATCHER as GUARD_MATCHER,
+  buildWriteGuardDenyReason,
   classifyAgyTool,
   evaluateShellCommand,
   resolveWriteGuard,
 } from "../src/hooks/agy-guard.js";
 import { isSessionTouched, readActiveSpawnParent } from "../src/hooks/agy-runtime.js";
-import { analyzeShellWrite, isGitMutationCommand } from "../src/hooks/shell.js";
-import { AGY_PRE_TOOL_USE_MATCHER as TEMPLATE_MATCHER } from "../src/templates/content.js";
+import {
+  analyzeShellWrite,
+  isGitMutationCommand,
+  matchSubagentForbiddenTaskCommand,
+  parseTlxTaskStarts,
+  shouldBridgeSessionCommand,
+} from "../src/hooks/shell.js";
+import { AGY_PRE_TOOL_USE_MATCHER } from "../src/templates/content.js";
 
 function makeRepo(withGit = false): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-guard-test-"));
@@ -99,16 +105,61 @@ test("session.ts state transitions: turn advance, !go bypass, useTask planWritte
   }
 });
 
-test("agy-guard.ts single-source matcher, tool classifier, and atomic compound shell evaluation", () => {
-  assert.equal(GUARD_MATCHER, TEMPLATE_MATCHER);
+test("agy-guard.ts single-source matcher, tool classifier, lazy purity, and atomic compound shell evaluation", () => {
+  const matcherRe = new RegExp(AGY_PRE_TOOL_USE_MATCHER, "i");
+  for (const toolName of [
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "create_file",
+    "delete_file",
+    "apply_patch",
+    "run_command",
+    "bash_tool",
+    "default_api_swarm",
+    "default_api_invoke_subagent",
+    "default_api_run_workflow",
+  ]) {
+    assert.notEqual(classifyAgyTool(toolName), "other", `${toolName} should be classified`);
+    assert.equal(matcherRe.test(toolName), true, `AGY_PRE_TOOL_USE_MATCHER must match ${toolName}`);
+  }
   assert.equal(classifyAgyTool("edit_file"), "file-write");
   assert.equal(classifyAgyTool("run_command"), "command");
   assert.equal(classifyAgyTool("default_api_swarm"), "swarm");
   assert.equal(classifyAgyTool("default_api_invoke_subagent"), "subagent");
   assert.equal(classifyAgyTool("read_file"), "other");
 
+  // Pure lazy guard callbacks must NOT run on allow paths and MUST run only on deny
   const repo = path.resolve(os.tmpdir(), "tlx-pure-guard-repo");
   const outsideFile = path.resolve(os.tmpdir(), "tlx-pure-outside.txt");
+  let cliCalls = 0;
+  let slugsCalls = 0;
+  const coldGuard = resolveWriteGuard({
+    repoRoot: repo,
+    isChild: false,
+    activeTask: null,
+    coldStartLocked: true,
+    cliCmd: () => {
+      cliCalls += 1;
+      return "node .trellis/bin/cli.js";
+    },
+    buildingSlugs: () => {
+      slugsCalls += 1;
+      return ["active-a"];
+    },
+  });
+  assert.ok(coldGuard);
+  assert.equal(cliCalls, 0, "resolveWriteGuard must not invoke cliCmd lazily on construction");
+  assert.equal(slugsCalls, 0, "resolveWriteGuard must not scan buildingSlugs lazily on construction");
+  assert.equal(evaluateShellCommand({ repoRoot: repo, baseCwd: repo, cmd: "git status", guard: coldGuard }).decision, "allow");
+  assert.equal(cliCalls, 0, "allowed shell command must not invoke cliCmd");
+  assert.equal(slugsCalls, 0, "allowed shell command must not scan buildingSlugs");
+  const denyReason = buildWriteGuardDenyReason(coldGuard, '"src/a.ts"', "editing");
+  assert.equal(cliCalls, 1);
+  assert.equal(slugsCalls, 1);
+  assert.match(denyReason, /node \.trellis\/bin\/cli\.js task use <slug>/);
+  assert.match(denyReason, /active-a/);
+
   const guard = resolveWriteGuard({
     repoRoot: repo,
     isChild: false,
@@ -410,7 +461,7 @@ test("agy-guard & session pure unit checks: extended tool classifier, repo hooks
   const repoHooks = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), ".agents/hooks.json"), "utf8"),
   ) as { trellisx: { PreToolUse: Array<{ matcher: string }> } };
-  assert.equal(repoHooks.trellisx.PreToolUse[0]?.matcher, GUARD_MATCHER);
+  assert.equal(repoHooks.trellisx.PreToolUse[0]?.matcher, AGY_PRE_TOOL_USE_MATCHER);
 
   const repo = makeRepo();
   try {
@@ -441,4 +492,103 @@ test("agy-guard & session pure unit checks: extended tool classifier, repo hooks
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test("shell.ts narrows cli.js matching, skips Node options, forwards --user/TLX_USER, and captures all task starts", () => {
+  // Unrelated project cli.js & inline eval flags must NOT be misidentified as TrellisX CLI
+  for (const unrelated of [
+    "node scripts/cli.js task start demo",
+    "node dist/cli.js task create demo",
+    "node ./dist/cli.js task start demo",
+    "node ./cli.js spec check",
+    'node -e "console.log(\'.trellis/bin/cli.js task start demo\')"',
+    "node --eval=1 .trellis/bin/cli.js task start demo",
+    'grep -c "tlx task start demo" src/app.ts',
+  ]) {
+    assert.deepEqual(parseTlxTaskStarts(unrelated), [], `must ignore unrelated cli.js: ${unrelated}`);
+    assert.equal(shouldBridgeSessionCommand(unrelated), false, `must not bridge unrelated: ${unrelated}`);
+    assert.equal(matchSubagentForbiddenTaskCommand(unrelated), null, `must not block unrelated: ${unrelated}`);
+  }
+
+  // Node flags, path normalization, absolute node paths, and subshell wrappers MUST be recognized
+  for (const withNodeFlags of [
+    "node --no-warnings .trellis/bin/cli.js task start demo",
+    "node --disable-warning ExperimentalWarning .trellis/bin/cli.js task start demo",
+    "node --env-file .env --no-warnings .trellis/bin/cli.js task start demo",
+    "node --env-file=.env .trellis/bin/cli.js task start demo",
+    "node -r ./preload.js .trellis/bin/cli.js task start demo",
+    "node -C development .trellis/bin/cli.js task start demo",
+    "node -- .trellis/bin/cli.js task start demo",
+    "node .trellis/bin/./cli.js task start demo",
+    "node .trellis//bin/cli.js task start demo",
+    "node .trellis/bin/../bin/cli.js task start demo",
+    "/usr/bin/node .trellis/bin/cli.js task start demo",
+    'bash -lc "node .trellis/bin/cli.js task start \\"demo\\""',
+    "cmd /c node .trellis/bin/cli.js task start demo",
+    "cmd /c tlx task start demo",
+    "powershell -Command node .trellis/bin/cli.js task start demo",
+    'pwsh -ExecutionPolicy Bypass -Command "node .trellis/bin/cli.js task start demo"',
+    "node node_modules/trellisx/dist/cli.js task start demo",
+  ]) {
+    assert.deepEqual(parseTlxTaskStarts(withNodeFlags), [{ slug: "demo" }], `must parse: ${withNodeFlags}`);
+    assert.equal(shouldBridgeSessionCommand(withNodeFlags), true, `must bridge: ${withNodeFlags}`);
+    assert.equal(matchSubagentForbiddenTaskCommand(withNodeFlags), "start", `must guard subagent: ${withNodeFlags}`);
+  }
+
+  // Redirections (including partial-quote targets) and embedded-quote options must NOT corrupt slug resolution
+  assert.deepEqual(parseTlxTaskStarts("node .trellis/bin/cli.js task start 2>&1"), [{}]);
+  assert.deepEqual(parseTlxTaskStarts("node .trellis/bin/cli.js task start > /dev/null"), [{}]);
+  assert.deepEqual(parseTlxTaskStarts('node .trellis/bin/cli.js task start >"/dev/null"'), [{}]);
+  assert.deepEqual(parseTlxTaskStarts('node .trellis/bin/cli.js task start 2>"nul"'), [{}]);
+  assert.deepEqual(parseTlxTaskStarts('node .trellis/bin/cli.js task start --foo="a b" my-plan'), [
+    { slug: "my-plan" },
+  ]);
+
+  // --user flag and leading/exported/PowerShell/cmd/env/sudo TLX_USER forwarding + clearing + single-& splitting
+  assert.deepEqual(parseTlxTaskStarts("node .trellis/bin/cli.js task start fix-auth --user alice"), [
+    { slug: "fix-auth", owner: "alice" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("TLX_USER=alice node --no-warnings .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUser: "alice" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("FOO=1 TLX_USER='bob' tlx task start fix-auth"), [
+    { slug: "fix-auth", envUser: "bob" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("sudo TLX_USER=bob node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUser: "bob" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("env -u FOO TLX_USER=alice tlx task start fix-auth"), [
+    { slug: "fix-auth", envUser: "alice" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("env -u TLX_USER node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUserCleared: true },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("env -i node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUserCleared: true },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts('TLX_USER="" node .trellis/bin/cli.js task start fix-auth'), [
+    { slug: "fix-auth", envUserCleared: true },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("export TLX_USER=alice && node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUser: "alice" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("$env:TLX_USER='alice'; node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUser: "alice" },
+  ]);
+  assert.deepEqual(parseTlxTaskStarts("set TLX_USER=bob & node .trellis/bin/cli.js task start fix-auth"), [
+    { slug: "fix-auth", envUser: "bob" },
+  ]);
+  assert.deepEqual(
+    parseTlxTaskStarts("echo ok & node .trellis/bin/cli.js task start first & node .trellis/bin/cli.js task start second --user bob"),
+    [{ slug: "first" }, { slug: "second", owner: "bob" }],
+  );
+  assert.deepEqual(parseTlxTaskStarts("TLX_USER=alice tlx task start fix-auth --user bob"), [
+    { slug: "fix-auth", owner: "bob", envUser: "alice" },
+  ]);
+
+  // Compound command with multiple task starts captures ALL of them
+  assert.deepEqual(
+    parseTlxTaskStarts("node .trellis/bin/cli.js task start first-task && TLX_USER=bob tlx task start second-task"),
+    [{ slug: "first-task" }, { slug: "second-task", envUser: "bob" }],
+  );
 });

@@ -1,7 +1,11 @@
 import { REPO_CLI_CMD } from "../core/paths.js";
-import { AGY_PRE_TOOL_USE_MATCHER } from "../hooks/agy-guard.js";
 
-export { AGY_PRE_TOOL_USE_MATCHER, REPO_CLI_CMD };
+/**
+ * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
+ * Kept in sync with `classifyAgyTool()` in `src/hooks/agy-guard.ts` (verified by unit tests).
+ */
+export const AGY_PRE_TOOL_USE_MATCHER =
+  ".*(edit|write|replace|create|delete|patch|command|bash|swarm|subagent|run_workflow).*";
 
 export const TEMPLATE_AGENTS_MD = `# <项目名称>
 

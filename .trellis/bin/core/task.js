@@ -1,11 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getHeadCommit, isGitRepo } from "./git.js";
-import { DIR_TRELLIS, readJson, toPosix, writeJsonAtomic } from "./paths.js";
+import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 import { bindSessionToTask, readSessionState, resetSessionsForArchivedTask, resolveSessionId, sessionFilePath, writeSessionState, } from "./session.js";
 import { renderPlanTemplate } from "../templates/content.js";
 import { resolveUser } from "./user.js";
 export { readSessionState, resolveSessionId, sessionFilePath, writeSessionState };
+export class AmbiguousTaskError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "AmbiguousTaskError";
+    }
+}
 export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 export function tasksRootDir(repoRoot) {
@@ -70,7 +76,7 @@ function matchByOwnerQualified(all, clean) {
     return (all.find((t) => t.record.owner === ownerPart &&
         (t.record.slug === taskPart || t.record.dirName === taskPart)) ?? null);
 }
-export function resolveActiveTask(repoRoot, slugOrDir, sessionId, owner) {
+export function resolveActiveTask(repoRoot, slugOrDir, sessionId, owner, options = {}) {
     const all = listActiveTasks(repoRoot);
     if (slugOrDir) {
         const clean = toPosix(slugOrDir).replace(/\/+$/, "");
@@ -88,7 +94,9 @@ export function resolveActiveTask(repoRoot, slugOrDir, sessionId, owner) {
             t.record.dirName === clean ||
             t.record.slug === base ||
             t.record.dirName === base;
-        const preferredOwner = owner ? resolveUser(repoRoot, owner).user : resolveUser(repoRoot).user;
+        const preferredOwner = owner
+            ? resolveUser(repoRoot, owner).user
+            : resolveUser(repoRoot, undefined, { ignoreEnv: options.ignoreEnvUser }).user;
         const ownMatches = all.filter((t) => (t.record.owner === preferredOwner || !t.record.owner) && matchesSlugOrDir(t));
         if (ownMatches.length === 1)
             return ownMatches[0];
@@ -102,7 +110,7 @@ export function resolveActiveTask(repoRoot, slugOrDir, sessionId, owner) {
             return anyMatches[0];
         if (anyMatches.length > 1) {
             const labels = anyMatches.map((t) => (t.record.owner ? `${t.record.owner}/${t.record.slug}` : t.relDir));
-            throw new Error(`Ambiguous task "${slugOrDir}" matches multiple owners: ${labels.join(", ")}. Specify <owner>/<slug>.`);
+            throw new AmbiguousTaskError(`Ambiguous task "${slugOrDir}" matches multiple owners: ${labels.join(", ")}. Specify <owner>/<slug>.`);
         }
         return null;
     }
@@ -123,9 +131,10 @@ export function createTask(repoRoot, rawSlug, title, sessionId, owner) {
         throw new Error(`Invalid slug "${rawSlug}". Use lowercase letters, digits, '-' or '_' (e.g. "fix-auth-timeout").`);
     }
     const effectiveOwner = resolveUser(repoRoot, owner).user;
-    const existing = listActiveTasks(repoRoot, { owner: effectiveOwner }).find((t) => t.record.slug === slug);
+    const existing = listActiveTasks(repoRoot, { owner: effectiveOwner, includeUnowned: true }).find((t) => t.record.slug === slug);
     if (existing) {
-        throw new Error(`Active task with slug "${slug}" already exists for user "${effectiveOwner}" at ${existing.relDir}`);
+        const scope = existing.record.owner ? ` for user "${existing.record.owner}"` : " (legacy unowned task)";
+        throw new Error(`Active task with slug "${slug}" already exists${scope} at ${existing.relDir}`);
     }
     const dirName = `${formatDatePrefix()}-${slug}`;
     const absDir = path.join(tasksRootDir(repoRoot), effectiveOwner, dirName);
@@ -156,7 +165,7 @@ export function createTask(repoRoot, rawSlug, title, sessionId, owner) {
 export function useTask(repoRoot, slugOrDir, sessionId, owner) {
     const found = resolveActiveTask(repoRoot, slugOrDir, undefined, owner);
     if (!found) {
-        throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`node .trellis/bin/cli.js task list --all\` to inspect.`);
+        throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`${repoCliCommand(repoRoot)} task list --all\` to inspect.`);
     }
     bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, "use");
     return found;
@@ -193,9 +202,10 @@ export function isPlanPlaceholderUntouched(taskAbsDir) {
 export function startTask(repoRoot, slugOrDir, options = {}) {
     const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId, options.owner);
     if (!found) {
+        const cli = repoCliCommand(repoRoot);
         throw new Error(slugOrDir
             ? `Task "${slugOrDir}" not found under .trellis/tasks/.`
-            : "No active task in this session. Pass a slug or run `task create <slug>` / `task use <slug>` first.");
+            : `No active task in this session. Pass a slug or run \`${cli} task create <slug>\` / \`${cli} task use <slug>\` first.`);
     }
     if (isPlanPlaceholderUntouched(found.absDir)) {
         throw new Error(`Cannot start "${found.record.slug}": ${found.relDir}/plan.md still contains the untouched template placeholder (${PLAN_PLACEHOLDER_MARKER}). Fill in plan.md, present it to the user, and remove the placeholder first.`);

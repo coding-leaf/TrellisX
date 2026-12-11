@@ -1,11 +1,6 @@
 import path from "node:path";
-import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix, repoCliCommand } from "../core/paths.js";
-import { analyzeShellWrite, isChainedTaskCreateAndStart, isGitMutationCommand, matchSubagentForbiddenTaskCommand, parseTlxTaskStartSlug, } from "./shell.js";
-/**
- * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
- * Pure leaf policy module: MUST NOT import `task.ts`, `session.ts`, or `templates/content.ts`.
- */
-export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|create|delete|patch|command|bash|swarm|subagent|run_workflow).*";
+import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix } from "../core/paths.js";
+import { analyzeShellWrite, isChainedTaskCreateAndStart, isGitMutationCommand, matchSubagentForbiddenTaskCommand, parseTlxTaskStarts, } from "./shell.js";
 export function classifyAgyTool(rawToolName) {
     const toolName = String(rawToolName || "").trim().toLowerCase();
     if (!toolName)
@@ -56,15 +51,24 @@ export function isRepoCodeFileTarget(repoRoot, rawTarget, baseCwd = repoRoot) {
     const trellisAbs = path.resolve(repoRoot, DIR_TRELLIS);
     return !isPathInside(trellisAbs, absTarget);
 }
+function resolveCliCmd(cliCmd) {
+    if (typeof cliCmd === "function")
+        return cliCmd() || "tlx";
+    return cliCmd || "tlx";
+}
+function resolveBuildingSlugs(buildingSlugs) {
+    if (typeof buildingSlugs === "function")
+        return buildingSlugs();
+    return buildingSlugs ?? [];
+}
 export function resolveWriteGuard(ctx) {
-    const cliCmd = repoCliCommand(ctx.repoRoot);
     if (ctx.activeTask && ctx.activeTask.status === "planning") {
         if (ctx.isChild) {
             return {
                 mode: "planning-child",
                 isChild: true,
                 allowedAbsDirs: [path.resolve(ctx.repoRoot, ctx.activeTask.relDir, "research")],
-                cliCmd,
+                cliCmd: ctx.cliCmd,
                 taskSlug: ctx.activeTask.slug,
                 taskRelDir: ctx.activeTask.relDir,
             };
@@ -76,7 +80,7 @@ export function resolveWriteGuard(ctx) {
                 path.resolve(ctx.repoRoot, ctx.activeTask.relDir),
                 path.resolve(ctx.repoRoot, DIR_TRELLIS, DIR_RUNTIME),
             ],
-            cliCmd,
+            cliCmd: ctx.cliCmd,
             taskSlug: ctx.activeTask.slug,
             taskRelDir: ctx.activeTask.relDir,
         };
@@ -86,8 +90,8 @@ export function resolveWriteGuard(ctx) {
             mode: "cold-start",
             isChild: ctx.isChild,
             allowedAbsDirs: [path.resolve(ctx.repoRoot, DIR_TRELLIS)],
-            cliCmd,
-            buildingSlugs: ctx.buildingSlugs ?? [],
+            cliCmd: ctx.cliCmd,
+            buildingSlugs: ctx.buildingSlugs,
         };
     }
     return null;
@@ -96,9 +100,9 @@ function isAllowedByGuard(absTarget, allowedAbsDirs) {
     return allowedAbsDirs.some((dir) => isPathInside(dir, absTarget));
 }
 export function buildWriteGuardDenyReason(guard, targetDesc, verb = "editing") {
-    const cli = guard.cliCmd || "tlx";
+    const cli = resolveCliCmd(guard.cliCmd);
     if (guard.mode === "cold-start") {
-        const buildingSlugs = guard.buildingSlugs ?? [];
+        const buildingSlugs = resolveBuildingSlugs(guard.buildingSlugs);
         const resumeHint = buildingSlugs.length > 0
             ? ` If resuming an existing task (${buildingSlugs.join(", ")}), run \`${cli} task use <slug>\` first to unlock immediately.`
             : "";
@@ -148,33 +152,44 @@ export function evaluateFileWrite(params) {
     return { decision: "allow", touchedRepoCode, touchedPlanMd };
 }
 export function evaluatePlanStartCommand(params) {
-    const { cmd, resolveTargetTask, turnSeq, planWrittenTurn } = params;
-    const startInfo = parseTlxTaskStartSlug(cmd);
-    if (!startInfo.isStart) {
+    const { cmd, resolveTargetTask, turnSeq, planWrittenTurn, cliCmd } = params;
+    const startInfos = parseTlxTaskStarts(cmd);
+    if (startInfos.length === 0) {
         return { decision: "allow" };
     }
     if (isChainedTaskCreateAndStart(cmd)) {
+        const cli = resolveCliCmd(cliCmd);
         return {
             decision: "deny",
-            reason: "[tlx plan gate] Cannot chain `tlx task create` and `tlx task start` in the same command. " +
-                "Fill in plan.md, present it to the user, and wait for explicit approval in the next user turn.",
+            reason: `[tlx plan gate] Cannot chain \`${cli} task create\` and \`${cli} task start\` in the same command. ` +
+                `Fill in plan.md, present it to the user, and wait for explicit approval in the next user turn.`,
         };
     }
-    const targetTask = resolveTargetTask(startInfo.slug);
-    if (targetTask && targetTask.status === "planning") {
-        if (targetTask.isPlaceholderUntouched) {
+    for (const startInfo of startInfos) {
+        const resolved = resolveTargetTask(startInfo);
+        if (!resolved.ok) {
             return {
                 decision: "deny",
-                reason: `[tlx plan gate] Cannot start "${targetTask.slug}": ${targetTask.relDir}/plan.md still contains the untouched template placeholder. ` +
-                    `Fill in plan.md, present it to the user, and wait for approval in the next turn.`,
+                reason: `[tlx plan gate] ${resolved.reason}`,
             };
         }
-        if (turnSeq > 0 && planWrittenTurn !== null && planWrittenTurn >= turnSeq) {
-            return {
-                decision: "deny",
-                reason: `[tlx plan gate] Cannot run \`tlx task start\` in the same turn that created or modified plan.md (turn ${turnSeq}). ` +
-                    `Present plan.md to the user and wait for explicit approval in the next user turn.`,
-            };
+        const targetTask = resolved.task;
+        if (targetTask && targetTask.status === "planning") {
+            if (targetTask.isPlaceholderUntouched) {
+                return {
+                    decision: "deny",
+                    reason: `[tlx plan gate] Cannot start "${targetTask.slug}": ${targetTask.relDir}/plan.md still contains the untouched template placeholder. ` +
+                        `Fill in plan.md, present it to the user, and wait for approval in the next turn.`,
+                };
+            }
+            if (turnSeq > 0 && planWrittenTurn !== null && planWrittenTurn >= turnSeq) {
+                const cli = resolveCliCmd(cliCmd);
+                return {
+                    decision: "deny",
+                    reason: `[tlx plan gate] Cannot run \`${cli} task start\` in the same turn that created or modified plan.md (turn ${turnSeq}). ` +
+                        `Present plan.md to the user and wait for explicit approval in the next user turn.`,
+                };
+            }
         }
     }
     return { decision: "allow" };
@@ -283,12 +298,13 @@ export function evaluateWorkflow(guard) {
     }
     return { decision: "allow" };
 }
-export function evaluateSubagentTaskCommand(cmd) {
+export function evaluateSubagentTaskCommand(cmd, cliCmd) {
     const sub = matchSubagentForbiddenTaskCommand(cmd);
     if (sub) {
+        const cli = resolveCliCmd(cliCmd);
         return {
             decision: "deny",
-            reason: `[tlx subagent gate] Subagent/worker sessions cannot run \`tlx task ${sub}\`. ` +
+            reason: `[tlx subagent gate] Subagent/worker sessions cannot run \`${cli} task ${sub}\`. ` +
                 `Task lifecycle transitions (create/use/start/archive) must be executed by the main session.`,
         };
     }

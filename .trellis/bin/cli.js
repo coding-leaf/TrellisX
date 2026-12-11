@@ -2,19 +2,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "./core/diff-tests.js";
+import { filterRiskyModifiedTests, scanTestDiff } from "./core/diff-tests.js";
 import { parseFlags } from "./core/flags.js";
 import { getGitRepoRoot, isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
-import { findRepoRoot, repoCliCommand } from "./core/paths.js";
+import { findRepoRoot, REPO_CLI_CMD, repoCliCommand } from "./core/paths.js";
 import { ackSpecs, checkSpecs, matchSpecs } from "./core/spec.js";
 import { archiveTask, createTask, listActiveTasks, resolveActiveTask, resolveSessionId, startTask, useTask, } from "./core/task.js";
 import { clearLocalUser, resolveUser, setLocalUser } from "./core/user.js";
-import { isKnownChildSession, recordReviewedTestDiffFingerprint } from "./hooks/agy-runtime.js";
-import { runAgyHook } from "./hooks/agy.js";
-import { REPO_CLI_CMD } from "./templates/content.js";
+import { recordCliReviewedTestDiff, runAgyHook } from "./hooks/agy.js";
 export { parseFlags };
-const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.0 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
+const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.1 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
   tlx init [--minimal] [--force]
@@ -137,7 +135,6 @@ function main() {
         const res = initProject(targetDir, {
             force: Boolean(flags.force || flags.f),
             minimal: Boolean(flags.minimal),
-            withAgy: Boolean(flags["with-agy"]),
         });
         console.log(`Initialized TrellisX in ${path.resolve(targetDir)}`);
         if (res.created.length > 0)
@@ -199,16 +196,8 @@ function main() {
             const explicitSessionId = (typeof flags.session === "string" && flags.session.trim()) ||
                 (process.env.TLX_SESSION_ID && process.env.TLX_SESSION_ID.trim()) ||
                 "";
-            if (explicitSessionId && !isKnownChildSession(repoRoot, explicitSessionId)) {
-                const testFp = computeTestDiffFingerprint(riskyTests);
-                if (testFp) {
-                    try {
-                        recordReviewedTestDiffFingerprint(repoRoot, explicitSessionId, testFp);
-                    }
-                    catch {
-                        // Non-fatal: CLI audit output already succeeded
-                    }
-                }
+            if (explicitSessionId) {
+                recordCliReviewedTestDiff(repoRoot, explicitSessionId, riskyTests);
             }
         }
         if (strict && riskyTests.length > 0) {
@@ -380,14 +369,14 @@ function main() {
                             console.log(`    note: ${entry.note}`);
                         console.log(`    changed: ${entry.changedFiles.join(", ")}`);
                     }
-                    console.log("Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run `tlx spec ack <spec-path> [spec-path...]`.");
+                    console.log(`Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run \`${cliHint} spec ack <spec-path> [spec-path...]\`.`);
                 }
                 if (res.unacked.length > 0) {
                     console.log(`Spec Check: ${res.unacked.length}/${res.checkedCount} watched spec(s) missing or outdated in .trellis/spec/.ack.json:`);
                     for (const entry of res.unacked) {
                         console.log(`- ${entry.spec} (${entry.reason})`);
                     }
-                    console.log(`Action: run \`tlx spec ack ${res.unacked.map((e) => e.spec).join(" ")}\` and commit .trellis/spec/.ack.json.`);
+                    console.log(`Action: run \`${cliHint} spec ack ${res.unacked.map((e) => e.spec).join(" ")}\` and commit .trellis/spec/.ack.json.`);
                 }
             }
             if (res.unmappedAreas.length > 0) {
@@ -406,7 +395,7 @@ function main() {
         }
         if (sub === "ack") {
             if (positional.length === 0)
-                throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
+                throw new Error(`Usage: ${cliHint} spec ack <spec-path> [spec-path...]`);
             const ackedList = ackSpecs(repoRoot, positional);
             for (const acked of ackedList) {
                 console.log(`Acked ${acked.specRelPath} (specHash=${acked.specHash.slice(0, 8)}, files=${acked.fileCount}) -> .trellis/spec/.ack.json`);
@@ -415,7 +404,7 @@ function main() {
         }
         throw new Error(`Unknown spec subcommand "${sub || ""}". Expected: match | check | ack`);
     }
-    throw new Error(`Unknown command "${cmd}". Run \`tlx --help\` for usage.`);
+    throw new Error(`Unknown command "${cmd}". Run \`${cliHint} --help\` for usage.`);
 }
 function isDirectCliRun() {
     const entry = process.argv[1];

@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import path from "node:path";
-import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
+import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff, } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
 import { findRepoRoot, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
 import { advanceSessionTurn, clearSessionStatusSig, isColdStartBypassInput, isColdStartGateEnabled, isColdStartLocked, markUnboundHintShown, readSessionState, recordPlanWritten, recordStatusInjection, writeSessionState, } from "../core/session.js";
 import { checkSpecs } from "../core/spec.js";
-import { isPlanPlaceholderUntouched, listActiveTasks, resolveActiveTask } from "../core/task.js";
-import { resolveUser } from "../core/user.js";
+import { AmbiguousTaskError, isPlanPlaceholderUntouched, listActiveTasks, resolveActiveTask, } from "../core/task.js";
+import { InvalidUserError, normalizeEnvUserId, resolveUser } from "../core/user.js";
 import { classifyAgyTool, evaluateFileWrite, evaluatePlanStartCommand, evaluateShellCommand, evaluateSpawn, evaluateSubagentTaskCommand, evaluateWorkflow, extractCommandLine, extractTargetFilePath, resolveWriteGuard, } from "./agy-guard.js";
-import { getChildParentId, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, isSessionTouched, markSessionTouched, recordSpawnWindow, recordStopFingerprint, } from "./agy-runtime.js";
+import { getChildParentId, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, isKnownChildSession, isSessionTouched, markSessionTouched, recordReviewedTestDiffFingerprint, recordSpawnWindow, recordStopFingerprint, } from "./agy-runtime.js";
 import { computeTurnFingerprint, getLatestUserInputStep, isChildOrWorkerSession, resolveTranscriptPath, } from "./agy-transcript.js";
 import { rewriteSessionCommand, shouldBridgeSessionCommand } from "./shell.js";
 export { rewriteSessionCommand };
@@ -109,27 +109,29 @@ export function handlePreInvocation(repoRoot, data) {
     const sess = readSessionState(repoRoot, sessionId);
     const fingerprint = computeTurnFingerprint(data);
     let dirty = advanceSessionTurn(sess, fingerprint, data.lastUserInput);
-    const cliCmd = repoCliCommand(repoRoot);
     const active = resolveActiveTask(repoRoot, undefined, sessionId);
     if (!active) {
         if (clearSessionStatusSig(sess)) {
             dirty = true;
         }
         // 1A: If unbound session opens in a repo with current user's active task(s), emit a 1-line hint ONCE per session (no lock)
-        const currentUser = resolveUser(repoRoot).user;
-        const repoTasks = listActiveTasks(repoRoot, { owner: currentUser, includeUnowned: true });
-        if (repoTasks.length > 0 && !sess.unboundHintShown) {
-            markUnboundHintShown(repoRoot, sess);
-            const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
-            return {
-                injectSteps: [
-                    {
-                        systemMessage: {
-                            systemMessage: `[tlx] Active task(s) in repo: ${summary}. Run \`${cliCmd} task use <slug>\` to continue; ignore for unrelated work.`,
+        if (!sess.unboundHintShown) {
+            const currentUser = resolveUser(repoRoot).user;
+            const repoTasks = listActiveTasks(repoRoot, { owner: currentUser, includeUnowned: true });
+            if (repoTasks.length > 0) {
+                markUnboundHintShown(repoRoot, sess);
+                const cliCmd = repoCliCommand(repoRoot);
+                const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
+                return {
+                    injectSteps: [
+                        {
+                            systemMessage: {
+                                systemMessage: `[tlx] Active task(s) in repo: ${summary}. Run \`${cliCmd} task use <slug>\` to continue; ignore for unrelated work.`,
+                            },
                         },
-                    },
-                ],
-            };
+                    ],
+                };
+            }
         }
         if (dirty)
             writeSessionState(repoRoot, sess);
@@ -147,6 +149,7 @@ export function handlePreInvocation(repoRoot, data) {
         return {};
     }
     recordStatusInjection(repoRoot, sess, statusSig);
+    const cliCmd = repoCliCommand(repoRoot);
     const statusLine = active.record.status === "planning"
         ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
             `Next: finish plan.md, present to user, wait for approval in next turn, then run \`${cliCmd} task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
@@ -181,8 +184,15 @@ export function handlePreToolUse(repoRoot, data) {
     const ownerSess = ownerSid ? readSessionState(repoRoot, ownerSid) : null;
     const active = ownerSid ? resolveActiveTask(repoRoot, undefined, ownerSid) : null;
     const coldStartLocked = !active && isColdStartLockedForToolUse(repoRoot, ownerSid, ownerSess, data);
-    const buildingSlugs = coldStartLocked
-        ? listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true })
+    let cachedCliCmd;
+    const getCliCmd = () => {
+        if (cachedCliCmd === undefined) {
+            cachedCliCmd = repoCliCommand(repoRoot);
+        }
+        return cachedCliCmd;
+    };
+    const getBuildingSlugs = coldStartLocked
+        ? () => listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true })
             .filter((t) => t.record.status === "building")
             .map((t) => t.record.slug)
         : undefined;
@@ -191,7 +201,8 @@ export function handlePreToolUse(repoRoot, data) {
         isChild,
         activeTask: active ? { slug: active.record.slug, relDir: active.relDir, status: active.record.status } : null,
         coldStartLocked,
-        buildingSlugs,
+        cliCmd: getCliCmd,
+        buildingSlugs: getBuildingSlugs,
     });
     // Case 1: Swarm `add` or `invoke_subagent` -> enforce isolated workspace guard & open inherit spawn window
     if (toolKind === "swarm" || toolKind === "subagent") {
@@ -230,7 +241,7 @@ export function handlePreToolUse(repoRoot, data) {
         return { decision: "allow" };
     const { key, cmd } = extracted;
     if (isChild) {
-        const subTaskRes = evaluateSubagentTaskCommand(cmd);
+        const subTaskRes = evaluateSubagentTaskCommand(cmd, getCliCmd);
         if (subTaskRes.decision === "deny") {
             return { decision: "deny", reason: subTaskRes.reason };
         }
@@ -240,16 +251,31 @@ export function handlePreToolUse(repoRoot, data) {
         const effectivePlanWrittenTurn = shellRes.touchedPlanMd ? ownerSess.turnSeq : ownerSess.planWrittenTurn;
         const planStartRes = evaluatePlanStartCommand({
             cmd,
-            resolveTargetTask: (slug) => {
-                const target = resolveActiveTask(repoRoot, slug, ownerSid) ?? active;
-                if (!target)
-                    return null;
-                return {
-                    slug: target.record.slug,
-                    relDir: target.relDir,
-                    status: target.record.status,
-                    isPlaceholderUntouched: isPlanPlaceholderUntouched(target.absDir),
-                };
+            cliCmd: getCliCmd,
+            resolveTargetTask: ({ slug, owner, envUser, envUserCleared }) => {
+                try {
+                    const normalizedEnvOwner = envUser ? normalizeEnvUserId(envUser) : null;
+                    const effectiveOwner = owner ?? (normalizedEnvOwner ?? undefined);
+                    const ignoreEnvUser = !owner && (Boolean(envUserCleared) || (Boolean(envUser) && !normalizedEnvOwner));
+                    const target = resolveActiveTask(repoRoot, slug, ownerSid, effectiveOwner, { ignoreEnvUser }) ?? (slug ? null : active);
+                    if (!target)
+                        return { ok: true, task: null };
+                    return {
+                        ok: true,
+                        task: {
+                            slug: target.record.slug,
+                            relDir: target.relDir,
+                            status: target.record.status,
+                            isPlaceholderUntouched: isPlanPlaceholderUntouched(target.absDir),
+                        },
+                    };
+                }
+                catch (err) {
+                    if (err instanceof AmbiguousTaskError || err instanceof InvalidUserError) {
+                        return { ok: false, reason: err.message };
+                    }
+                    throw err;
+                }
             },
             turnSeq: ownerSess.turnSeq,
             planWrittenTurn: effectivePlanWrittenTurn,
@@ -348,6 +374,20 @@ export function handleStop(repoRoot, data) {
         decision: "continue",
         reason: `[tlx stop gate] ${parts.join(" ")}`,
     };
+}
+export function recordCliReviewedTestDiff(repoRoot, explicitSessionId, riskyTests) {
+    const sid = explicitSessionId.trim();
+    if (!sid || isKnownChildSession(repoRoot, sid))
+        return;
+    const testFp = computeTestDiffFingerprint(riskyTests);
+    if (!testFp)
+        return;
+    try {
+        recordReviewedTestDiffFingerprint(repoRoot, sid, testFp);
+    }
+    catch {
+        // Non-fatal: CLI audit output already succeeded
+    }
 }
 export function runAgyHook(mode, rawStdin) {
     const fallback = mode === "pre-tool-use" ? { decision: "allow" } : {};

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getChangedFilesSince, getFileLastCommit, getWorkingTreeChangedFiles, isGitRepo, listTrackedAndUntrackedFiles, } from "./git.js";
 import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
-import { DIR_TRELLIS, readJson, relPosix, toPosix, writeJsonAtomic } from "./paths.js";
+import { DIR_TRELLIS, readJson, relPosix, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 const ACK_REL_PATH = `${DIR_TRELLIS}/spec/.ack.json`;
 const IGNORED_UNMAPPED_PREFIXES = [
     ".trellis/",
@@ -468,7 +468,7 @@ export function checkSpecs(repoRoot, options = {}) {
 }
 export function ackSpecs(repoRoot, specArgs) {
     if (specArgs.length === 0) {
-        throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
+        throw new Error(`Usage: ${repoCliCommand(repoRoot)} spec ack <spec-path> [spec-path...]`);
     }
     const specs = discoverSpecs(repoRoot);
     const resolvedSpecs = [];
