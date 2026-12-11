@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CORE_SKILLS,
   TEMPLATE_AGENTS_MD,
@@ -8,11 +9,90 @@ import {
 } from "../templates/content.js";
 import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
 
+export interface InitOptions {
+  force?: boolean;
+  minimal?: boolean;
+  /** @deprecated Default init already installs full standalone + AGY suite unless `minimal: true`. */
+  withAgy?: boolean;
+}
+
 export interface InitResult {
   created: string[];
   skipped: string[];
   warnings: string[];
-  hooksPath: string;
+  hooksPath: string | null;
+}
+
+const BIN_PACKAGE_JSON = '{\n  "type": "module"\n}\n';
+
+function normalizeComparePath(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function resolveRuntimeSourceDir(): string | null {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidate = path.resolve(here, "..");
+    if (fs.existsSync(path.join(candidate, "cli.js"))) {
+      return candidate;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function copyRuntimeJsTree(srcDir: string, destDir: string): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcAbs = path.join(srcDir, entry.name);
+    const destAbs = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "test" || entry.name.startsWith(".")) continue;
+      copyRuntimeJsTree(srcAbs, destAbs);
+    } else if (entry.isFile() && entry.name.endsWith(".js")) {
+      fs.copyFileSync(srcAbs, destAbs);
+    }
+  }
+}
+
+function embedStandaloneRuntime(
+  repoRoot: string,
+  force: boolean,
+  created: string[],
+  skipped: string[],
+  warnings: string[],
+): void {
+  const destRoot = path.join(repoRoot, DIR_TRELLIS, "bin");
+  const destLabel = `${DIR_TRELLIS}/bin/`;
+  const sourceRoot = resolveRuntimeSourceDir();
+  if (!sourceRoot) {
+    warnings.push("Could not locate compiled TrellisX runtime to embed into .trellis/bin/.");
+    return;
+  }
+
+  if (normalizeComparePath(sourceRoot) === normalizeComparePath(destRoot)) {
+    skipped.push(destLabel);
+    return;
+  }
+
+  const cliDest = path.join(destRoot, "cli.js");
+  const pkgDest = path.join(destRoot, "package.json");
+  if (fs.existsSync(cliDest) && !force) {
+    if (!fs.existsSync(pkgDest)) {
+      fs.writeFileSync(pkgDest, BIN_PACKAGE_JSON, "utf8");
+    }
+    skipped.push(destLabel);
+    return;
+  }
+
+  if (force && fs.existsSync(destRoot)) {
+    fs.rmSync(destRoot, { recursive: true, force: true });
+  }
+  copyRuntimeJsTree(sourceRoot, destRoot);
+  fs.writeFileSync(pkgDest, BIN_PACKAGE_JSON, "utf8");
+  created.push(destLabel);
 }
 
 function writeIfMissingOrForce(
@@ -33,13 +113,15 @@ function writeIfMissingOrForce(
   created.push(toPosix(relPath));
 }
 
-export function initProject(repoRoot: string, options: { force?: boolean } = {}): InitResult {
+export function initProject(repoRoot: string, options: InitOptions = {}): InitResult {
   const force = Boolean(options.force);
+  const minimal = Boolean(options.minimal);
   const created: string[] = [];
   const skipped: string[] = [];
   const warnings: string[] = [];
 
-  writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, force, created, skipped);
+  // AGENTS.md is user-owned project guidance: create when missing, never clobber on --force.
+  writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, false, created, skipped);
   writeIfMissingOrForce(
     repoRoot,
     `${DIR_TRELLIS}/.gitignore`,
@@ -49,6 +131,16 @@ export function initProject(repoRoot: string, options: { force?: boolean } = {})
     skipped,
   );
 
+  if (minimal) {
+    return {
+      created,
+      skipped,
+      warnings,
+      hooksPath: null,
+    };
+  }
+
+  embedStandaloneRuntime(repoRoot, force, created, skipped, warnings);
   fs.mkdirSync(path.join(repoRoot, DIR_TRELLIS, "tasks"), { recursive: true });
 
   for (const [skillName, skillBody] of Object.entries(CORE_SKILLS)) {

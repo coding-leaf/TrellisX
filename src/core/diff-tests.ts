@@ -1,5 +1,12 @@
 import crypto from "node:crypto";
-import { getUnifiedDiff, getWorkingTreeChangedFiles, isGitRepo } from "./git.js";
+import {
+  getHeadCommit,
+  getMergeBase,
+  getUnifiedDiff,
+  getWorkingTreeChangedFiles,
+  isGitRepo,
+  resolveGitCommit,
+} from "./git.js";
 import { toPosix } from "./paths.js";
 
 export interface ModifiedTestFile {
@@ -35,9 +42,19 @@ export function isTestFilePath(relPath: string): boolean {
 }
 
 export function scanTestDiff(repoRoot: string, baseRef?: string | null): DiffTestsResult {
-  const effectiveBase = baseRef || null;
+  const rawBase = baseRef || null;
   if (!isGitRepo(repoRoot)) {
-    return { baseRef: effectiveBase, modifiedExistingTests: [], addedTestFiles: [] };
+    return { baseRef: rawBase, modifiedExistingTests: [], addedTestFiles: [] };
+  }
+
+  let effectiveBase: string | null = null;
+  if (rawBase) {
+    const resolved = resolveGitCommit(repoRoot, rawBase);
+    if (!resolved) {
+      throw new Error(`Invalid git base ref "${rawBase}": not a valid commit in this repository.`);
+    }
+    const head = getHeadCommit(repoRoot);
+    effectiveBase = head ? (getMergeBase(repoRoot, resolved, "HEAD") ?? resolved) : resolved;
   }
 
   const rawDiff = getUnifiedDiff(repoRoot, effectiveBase ?? undefined);

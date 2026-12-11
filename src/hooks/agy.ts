@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
-import { findRepoRoot, sanitizeSessionId } from "../core/paths.js";
+import { findRepoRoot, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
 import {
   advanceSessionTurn,
   clearSessionStatusSig,
@@ -18,6 +18,7 @@ import {
 } from "../core/session.js";
 import { checkSpecs } from "../core/spec.js";
 import { isPlanPlaceholderUntouched, listActiveTasks, resolveActiveTask } from "../core/task.js";
+import { resolveUser } from "../core/user.js";
 import {
   classifyAgyTool,
   evaluateFileWrite,
@@ -192,14 +193,16 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
   const fingerprint = computeTurnFingerprint(data);
   let dirty = advanceSessionTurn(sess, fingerprint, data.lastUserInput);
 
+  const cliCmd = repoCliCommand(repoRoot);
   const active = resolveActiveTask(repoRoot, undefined, sessionId);
   if (!active) {
     if (clearSessionStatusSig(sess)) {
       dirty = true;
     }
 
-    // 1A: If unbound session opens in a repo with active task(s), emit a 1-line hint ONCE per session (no lock)
-    const repoTasks = listActiveTasks(repoRoot);
+    // 1A: If unbound session opens in a repo with current user's active task(s), emit a 1-line hint ONCE per session (no lock)
+    const currentUser = resolveUser(repoRoot).user;
+    const repoTasks = listActiveTasks(repoRoot, { owner: currentUser, includeUnowned: true });
     if (repoTasks.length > 0 && !sess.unboundHintShown) {
       markUnboundHintShown(repoRoot, sess);
       const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
@@ -207,7 +210,7 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: `[tlx] Active task(s) in repo: ${summary}. Run \`tlx task use <slug>\` to continue; ignore for unrelated work.`,
+              systemMessage: `[tlx] Active task(s) in repo: ${summary}. Run \`${cliCmd} task use <slug>\` to continue; ignore for unrelated work.`,
             },
           },
         ],
@@ -234,9 +237,9 @@ export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreIn
   const statusLine =
     active.record.status === "planning"
       ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
-        `Next: finish plan.md, present to user, wait for approval in next turn, then run \`tlx task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
+        `Next: finish plan.md, present to user, wait for approval in next turn, then run \`${cliCmd} task start ${active.record.slug}\`. Only ${active.relDir}/** may be edited now.`
       : `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
-        `Next: implement per plan.md -> read-only tlx-verify (and \`tlx spec check\` if specs exist) -> commit & \`tlx task archive ${active.record.slug}\`.`;
+        `Next: implement per plan.md -> read-only tlx-verify (and \`${cliCmd} spec check\` if specs exist) -> commit & \`${cliCmd} task archive ${active.record.slug}\`.`;
 
   return {
     injectSteps: [
@@ -273,7 +276,7 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
   const coldStartLocked = !active && isColdStartLockedForToolUse(repoRoot, ownerSid, ownerSess, data);
 
   const buildingSlugs = coldStartLocked
-    ? listActiveTasks(repoRoot)
+    ? listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true })
         .filter((t) => t.record.status === "building")
         .map((t) => t.record.slug)
     : undefined;
@@ -440,13 +443,14 @@ export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
   }
   recordStopFingerprint(repoRoot, sessionId, fingerprint);
 
+  const cliCmd = repoCliCommand(repoRoot);
   const parts: string[] = [];
   if (specRes.stale.length > 0) {
     const staleList = specRes.stale
       .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
       .join("; ");
     parts.push(
-      `Stale Spec(s): ${staleList}. Run \`tlx spec check\` and sync affected Spec(s) if contracts/boundaries changed.`,
+      `Stale Spec(s): ${staleList}. Run \`${cliCmd} spec check\` and sync affected Spec(s) if contracts/boundaries changed.`,
     );
   }
   if (riskyTests.length > 0) {
@@ -454,7 +458,7 @@ export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
       .map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`)
       .join(", ");
     parts.push(
-      `Existing test assertion diff detected in: ${testList}. Run \`tlx diff-tests\` to confirm no existing assertions were weakened or deleted without justification.`,
+      `Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to confirm no existing assertions were weakened or deleted without justification.`,
     );
   }
 

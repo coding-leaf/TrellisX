@@ -1,105 +1,85 @@
 # TrellisX (`tlx`)
 
-> 面向新一代强模型（与按量计费友好）的极轻 AI 编程工程底座。目标项目零脚本拷贝，运行逻辑统一收归 `tlx` CLI。
-
-CLI 与 Task / Spec 能力完全平台无关，可在任意仓库使用；当前运行期生命周期 Hook 深度适配 **Antigravity**。
+> 仓内自包含、零运行时依赖的 AI 编程工程底座：只要仓库初始化过 TrellisX，任何人或任何设备 `git clone` 后无需全局安装 `tlx`，直接用 `node .trellis/bin/cli.js` 即可体验完整命令、Skill、Hook 与任务接力；通过按人隔离的 `user` 目录与索引，实现个人多机同步与多人协作零冲突。
 
 ---
 
-## 为什么是 TrellisX
+## 仓库自带 vs 本机隔离
 
-- **零运行时依赖 & 0 空闲 Token 税**：`package.json` 零外部依赖，仅用 Node.js 内置模块，Hook 毫秒级冷启动；无活跃任务时 0 状态注入，有活跃任务仅注入 1–2 行，子代理 / Swarm 保持零注入豁免。
-- **3 态极简闭环**：持久化任务只有 `planning → building → archived` 三态，精简版 `plan.md` 直接兼任跨会话 Handoff 快照，配合 `tlx task use <slug>` 接力，不靠上下文压缩赌运气。
-- **确定性硬闸门，而非堆长提示词**：用 Hook 在工具执行前守住底线——首轮冷启动只读门、`planning` 白名单写锁、防同轮自批、子代理禁改任务状态、以及 O(1) 快路径 `Stop` 审计（标脏 Spec 与测试断言削弱）。
-- **零 Spec 税 + 按需防腐**：默认不生成 `.trellis/spec/` 与 `workflow.md`，空 Spec 仓 `tlx spec check` / `match` O(1) 早退；仅在确实存在“看源码推不出的局部暗坑/外部契约”时按需启用 `covers:` / `watch:` + `.ack.json`（写法见 `tlx spec --help`）。
-
----
-
-## 工作流闭环与运行机制
-
-```mermaid
-flowchart LR
-    U["新会话 / 归档后首轮"] --> G["冷启动只读门（第 2 轮解锁 / !go 直通）"]
-    G -- "单文件轻量小改" --> Q["下轮直接修改 + 跑验收命令"]
-    G -- "标准任务: tlx task create" --> P["planning: tlx-plan -> 精简 plan.md"]
-    P -- "下轮确认 + tlx task start" --> B["building: 实现 -> 只读 tlx-verify (对话汇报)"]
-    B -- "验收通过 + 提交" --> W["Wrap: 按需 tlx-distill -> archive"]
-    W --> A["archived（1 行索引 + 复位冷启动门）"]
-```
-
-### 3 个内置核心 Skill（`tlx init` 直写 `.agents/skills/`）
-- **`tlx-plan`**：先查代码与测试（有 Spec 时按需跑 `tlx spec match`）；有真实业务或方案分歧时先用大白话对齐，意图清晰后简明填写 `plan.md` 并等待下轮确认。
-- **`tlx-verify`**：优先在独立只读上下文核查 `git diff`、`tlx diff-tests`、实测命令与视觉截图（有 Spec 时跑 `tlx spec check`），直接在对话内汇报结论、Blocker/Nit 与残余风险（不生成 `delivery.md`）。
-- **`tlx-distill`**：仅在重复踩坑或用户纠偏时触发，按四层优先级分流并遵循“能从源码推出的不写文档”。
-
-### 运行期 Hook 闸门（Antigravity）
-- **冷启动跨轮门**：无活跃任务且新会话/归档后首轮禁止改写非 `.trellis/` 仓内代码（第 2 轮起自动解锁；首句 `!go` 当轮直通，不影响 `planning` 锁）；同轮指纹升级不误增轮次。
-- **规划写锁 & 防绕过**：`planning` 期间主会话仅放行 `<task>/**`，子代理/Swarm 仅放行 `<task>/research/**`；锁定期统一拦截文件写（含 `create`/`delete`/`patch` 及缺路径写）、高置信度写 Shell、`run_workflow` 与 `share`/`branch` 隔离工作区；禁止同轮自批 `tlx task start`，且任意阶段禁止子代理执行 `tlx task create|use|start|archive`。
-- **O(1) 收尾审计（Stop Hook）**：纯问答、子代理、未改业务代码或 `planning` 阶段直接返回 `{}`；仅在实际改过非 `.trellis/` 代码后检查标脏 Spec 与测试断言削弱，同状态每会话最多提醒 1 次。
-
-### `tlx init` 落盘结构
-```text
-<你的业务项目>/
-├── AGENTS.md                   # 一屏以内：验收命令、真实暗坑与协同红线
-├── .agents/
-│   ├── hooks.json              # Antigravity 生命周期 Hook（老仓兼容原位合并 .agent/hooks.json）
-│   └── skills/tlx-*/SKILL.md   # 3 个内置核心 Skill（tlx-plan / tlx-verify / tlx-distill）
-└── .trellis/
-    ├── .gitignore              # 忽略 .runtime/ 运行期会话与去重状态
-    └── tasks/                  # 活跃任务（精简 plan.md）与 archive/index.md
-```
+| 层级 | 文件 / 能力 | 是否进 Git | 作用 |
+| :--- | :--- | :---: | :--- |
+| **仓内零安装运行时** | `.trellis/bin/`（约 140 KB，零依赖） | ✅ 进 Git | 任何机器 `clone` 后只需 Node >= 20，直接运行 `node .trellis/bin/cli.js <cmd>` |
+| **团队红线与契约** | `AGENTS.md`、`.trellis/spec/*.md` + `.ack.json` | ✅ 进 Git | 一屏红线 + 按需路径召回与内容哈希防腐，CI `--strict` 兜底 |
+| **按人隔离的任务流** | `.trellis/tasks/<user>/`、`archive/<user>/index.md` | ✅ 进 Git | 跨设备/跨队友接力 `plan.md`；按 `user` 分目录和归档索引，多人并行不撞冲突 |
+| **内置 Skill 与 Hook** | `.agents/skills/`、`.agents/hooks.json` | ✅ 进 Git | Hook 与 Skill 统一调用 `node .trellis/bin/cli.js`，克隆仓库后开箱即用 |
+| **本机运行态** | `.trellis/.runtime/`（默认 gitignore） | ❌ 留本地 | 会话指针、Hook 计数、本地 `user` 覆盖（`.trellis/.runtime/user`） |
 
 ---
 
 ## 快速开始
 
+### 1. 首次为仓库接入 TrellisX
+
 ```bash
-# 1. 构建并链接全局 tlx（需 Node.js >= 20；无 pnpm 可改用 npm）
+# 安装全局 tlx（仅首次初始化/升级仓内运行时需要；需 Node.js >= 20）
 git clone https://github.com/coding-leaf/TrellisX.git
 cd TrellisX
 pnpm install && pnpm run build
 npm link
 
-# 2. 进入业务项目初始化
+# 在目标业务仓库一键初始化完整自包含套件
 cd <你的业务项目>
 tlx init
 ```
 
-> 初始化或升级 `.agents/hooks.json` 后，在 Antigravity 中执行 `/hooks` 重新信任并开启新会话，Hook 即刻生效。
+提交生成的 `AGENTS.md`、`.trellis/`（自动忽略 `.runtime/`）和 `.agents/` 后，**任何新电脑或队友拉取仓库后都不再需要安装全局 `tlx`**：
+
+```bash
+# 拉取仓库即可直接使用全部命令（零全局安装、零身份配置）
+node .trellis/bin/cli.js user
+node .trellis/bin/cli.js task create fix-auth --title "修复鉴权超时"
+node .trellis/bin/cli.js task list
+node .trellis/bin/cli.js spec check --strict
+node .trellis/bin/cli.js diff-tests --base origin/main --strict
+```
+
+> 仅需最简团队底座（`AGENTS.md` + `.trellis/.gitignore`，不嵌入 `.trellis/bin/` 和 `.agents/`）时，可运行 `tlx init --minimal`。  
+> 在 Antigravity 中首次拉取含 `.agents/hooks.json` 的仓库后，执行一次 `/hooks` 信任并新开会话即可生效。
+
+---
+
+## 多人协同：`user` 标识
+
+- **零配置自动识别**：按优先级解析 `--user` → `TLX_USER` → `.trellis/.runtime/user` → `git config user.name` → `git config user.email` 前缀 → 系统用户名 → `default`。
+- **本地覆写**：随时运行 `node .trellis/bin/cli.js user <name>` 写入 `.trellis/.runtime/user`（不进 Git），`--clear` 清除覆写。
+- **按人隔离防冲突**：
+  - 活跃任务落盘在 `.trellis/tasks/<user>/<YYYY-MM-DD>-<slug>/`，`task.json` 记录 `owner`；不同成员可同时创建同名 slug。
+  - `task list` 默认只展示自己的任务；加 `--all` 查看全队，加 `--user <name>` 查看指定成员。
+  - 接力队友任务直接运行 `task use <owner>/<slug>`（全仓唯一 slug 也可直接 `task use <slug>`）。
+  - 归档写入 `.trellis/tasks/archive/<owner>/index.md`，多人并行归档零合并冲突。
 
 ---
 
 ## 核心命令
 
+（仓内均可用 `node .trellis/bin/cli.js` 替代 `tlx`）
+
 | 命令 | 作用 |
 | :--- | :--- |
-| `tlx init [--force]` | 初始化极简 `AGENTS.md`、3 个内置 Skill 与 `.agents/hooks.json`（老仓原位合并 `.agent/hooks.json`） |
-| `tlx task create <slug> [--title "..."]` | 创建 `planning` 任务（记录 `baseCommit`）与精简版 `plan.md`（兼任 Handoff） |
-| `tlx task use <slug>` | 在新会话绑定已有活跃任务，实现跨会话 Handoff 接力 |
-| `tlx task start [slug]` | 用户确认计划后转为 `building`，解锁业务代码写入 |
-| `tlx task current / list` | 查看当前会话活跃任务 / 全仓活跃任务 |
-| `tlx task archive [slug]` | 原子归档任务，向 `.trellis/tasks/archive/index.md` 追加 1 行索引并复位冷启动门 |
-| `tlx spec [match\|check\|ack\|--help]` | 可选路径绑定 Spec 路由/标脏检查与指纹确认（空 Spec O(1) 早退，写法见 `tlx spec --help`） |
-| `tlx diff-tests [--base ref]` | 扫描 `git diff` 中被修改或删除的已有测试断言与整文件删除 |
+| `tlx init [--minimal] [--force]` | 默认初始化完整自包含套件（含 `.trellis/bin/`、`.agents/` 与放开 `tasks/`）；`--force` 可同步升级仓内运行时 |
+| `tlx user [<name> \| --clear]` | 查看、设置或清除本地开发者标识（写入 `.trellis/.runtime/user`） |
+| `tlx task <create\|use\|start\|current\|list\|archive>` | 按 `user` 隔离的任务与 `plan.md` 接力（支持 `--user <name>`、`list --all`） |
+| `tlx spec match [paths...] [--base <ref>]` | 按 `covers:` 召回相关 Spec（无 Spec 时 O(1) 早退） |
+| `tlx spec check [--base <ref>] [--strict]` | 检查 watched Spec 是否过期；`--strict` 用于 CI 确定性拦截 |
+| `tlx spec ack <spec-path> [spec-path...]` | 写入归一化内容哈希到 `.trellis/spec/.ack.json`（提交前即可执行） |
+| `tlx diff-tests [--base <ref>] [--strict]` | 基于 `merge-base` 对比工作区，拦截已有测试断言削弱或整文件删除 |
 | `tlx hook <pre-invocation\|pre-tool-use\|stop>` | Antigravity Hook 入口（由 `.agents/hooks.json` 自动调用） |
 
----
+### CI 接入示例（GitHub Actions，无需全局安装）
 
-## 环境变量与运维注意
-
-| 环境变量 | 说明 |
-| :--- | :--- |
-| `TLX_COLD_START_GATE` | 设为 `0` / `false` / `off` 可关闭无活跃任务的首轮冷启动只读门（默认开启） |
-| `TLX_DISABLE_HOOKS` | 设为 `1` 可全局禁用所有 `tlx hook`（兼容 `TRELLIS_DISABLE_HOOKS=1`） |
-| `TLX_SESSION_ID` | 显式指定任务会话 ID；在 Antigravity 中由 `PreToolUse` Hook 自动桥接 |
-| `TRELLIS_AGY_BRAIN_DIR` | 自定义 Antigravity `transcript.jsonl` 所在的 brain 根目录（默认 `~/.gemini/antigravity/brain`） |
-
-- **最小通用默认集**：内核仅内置跨语言通用约定（测试文件模式、常见忽略目录），不堆砌框架特例。
-- **Hook 迁移与重载**：修改 `.agents/hooks.json`（或将老仓 `.agent/hooks.json` 迁至 `.agents/hooks.json`）后，**务必运行 `/hooks` 重新信任并新开会话**；切勿在旧会话未刷新前直接删除 `.agent/` 目录，以免旧缓存 Hook `cwd` 失效。
-- **本地开发更新**：本机通过 `npm link` 链接到 `dist/cli.js` 时，修改 `src/` 后须执行 `pnpm run build` 才会更新全局 `tlx`。
-
----
-
-## 路线图
-
-- **多平台与升级**：补齐 CodeBuddy / Claude / Codex 轻量 Hook、`tlx upgrade-core`（仅刷新内置 Skill，不动 `AGENTS.md`）与项目级配置覆盖。
+```yaml
+- name: Check specs and test assertions
+  run: |
+    node .trellis/bin/cli.js spec check --strict
+    node .trellis/bin/cli.js diff-tests --base origin/${{ github.base_ref || 'main' }} --strict
+```

@@ -1,6 +1,7 @@
+import { REPO_CLI_CMD } from "../core/paths.js";
 import { AGY_PRE_TOOL_USE_MATCHER } from "../hooks/agy-guard.js";
 
-export { AGY_PRE_TOOL_USE_MATCHER };
+export { AGY_PRE_TOOL_USE_MATCHER, REPO_CLI_CMD };
 
 export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
@@ -21,7 +22,6 @@ export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
 - 贴合周边代码的风格、命名与注释密度，不顺手重构无关文件；未经确认不执行 \`git push\`、发版或修改线上资源。
 - 有真实业务歧义先用大白话问清，意图清晰直接推进并实测验证。
-- 涉及跨模块修改、复杂排错或有方案取舍的任务，用 \`tlx task create <slug>\` 建立任务对齐 \`plan.md\` 后再动工（切换会话前更新 \`plan.md\` 接力要点，新会话用 \`tlx task use <slug>\` 接力）。
 `;
 
 export function renderPlanTemplate(title: string): string {
@@ -41,21 +41,21 @@ export function renderPlanTemplate(title: string): string {
 ## 关键文件与接力
 - **关键文件**：\`<精确路径>\`
 - **已确认决策**：<核心结论>
-- **下一步**：<实现起点或新会话接力动作（如 \`tlx task use <slug>\`）>
+- **下一步**：<实现起点或新会话接力动作（如 \`${REPO_CLI_CMD} task use <slug>\`）>
 `;
 }
 
 export const CORE_SKILLS: Record<string, string> = {
   "tlx-plan": `---
 name: tlx-plan
-description: 涉及跨模块修改、复杂排错或有方案取舍时，配合 tlx task create <slug> 查证代码并对齐 plan.md。
+description: 涉及跨模块修改、复杂排错或有方案取舍时，配合 task create <slug> 查证代码并对齐 plan.md。
 ---
 
 # 任务规划与行为对齐
 
-1. **先查证据再问人**：先读相关代码与测试（若项目存在 \`.trellis/spec/\`，顺手跑 \`tlx spec match <拟改动路径...>\`），代码能回答的事实不反问用户；复杂排查按需落盘同目录 \`research/*.md\`。
+1. **先查证据再问人**：先读相关代码与测试（若项目存在 \`.trellis/spec/\`，顺手跑 \`${REPO_CLI_CMD} spec match <拟改动路径...>\`），代码能回答的事实不反问用户；复杂排查按需落盘同目录 \`research/*.md\`。
 2. **有真实分歧先对齐**：若产品意图、边界范围或方案取舍尚未明确，直接用大白话列出未决决策点（附基于源码的推荐选项与代价），等用户拍板后再敲定 \`plan.md\`。
-3. **意图清晰即落盘**：按 \`plan.md\` 模板简明填写（填写后删除占位标记），多模块联动按需补图，小改动不必硬凑复杂结构；展示给用户确认，收到下一轮批准后再执行 \`tlx task start <slug>\` 解锁编码。
+3. **意图清晰即落盘**：执行 \`${REPO_CLI_CMD} task create <slug>\` 按 \`plan.md\` 模板简明填写（填写后删除占位标记），多模块联动按需补图，小改动不必硬凑复杂结构；展示给用户确认，收到下一轮批准后再执行 \`${REPO_CLI_CMD} task start <slug>\` 解锁编码。
 `,
 
   "tlx-verify": `---
@@ -67,7 +67,7 @@ description: 实现完成后进行独立只读质量验收、核查测试断言�
 
 > 优先在全新只读上下文/子代理中执行，摆脱作者视角，仅核查与汇报，不修改业务或测试文件。
 
-1. **范围与断言审计**：对照 \`plan.md\` 与 \`git diff\`，运行 \`tlx diff-tests\` 确认已有测试断言未被无故削弱或删除，核查有无越界改动；若存在 \`.trellis/spec/\`，运行 \`tlx spec check\` 核对对外契约是否同步。
+1. **范围与断言审计**：对照 \`plan.md\` 与 \`git diff\`，运行 \`${REPO_CLI_CMD} diff-tests\` 确认已有测试断言未被无故削弱或删除，核查有无越界改动；若存在 \`.trellis/spec/\`，运行 \`${REPO_CLI_CMD} spec check\` 核对对外契约是否同步。
 2. **实跑一手证据**：运行 \`plan.md\` 与 \`AGENTS.md\` 中的验证命令并给出真实结果，按改动影响面顺查相邻回归；涉及 UI/图表时，渲染产物并直接查看截图核对布局与视觉细节。
 3. **对话内汇报**：直接汇报实测结论、发现的 \`Blocker\` / \`Nit\` 及客观残余风险（无则写“无”）；存在 Blocker 交回修复重验，反复未解或有设计分歧时及时交由用户裁决。
 `,
@@ -83,7 +83,7 @@ description: 同类错误出现第二次、用户明确纠正模型、或沉淀�
 
 ## 分流优先级（从硬到软）
 1. **确定性防线（最高优先）**：能写成单测、Linter、脚本参数校验或 Hook 的，直接落地为代码，不写文档。
-2. **路径绑定暗坑（\`.trellis/spec/\`）**：强绑定特定路径、看源码推不出的外部契约或历史雷区，写入 \`.trellis/spec/\` 并配 \`covers:\` / \`watch:\`（写法见 \`tlx spec --help\`）。
+2. **路径绑定暗坑（\`.trellis/spec/\`）**：强绑定特定路径、看源码推不出的外部契约或历史雷区，写入 \`.trellis/spec/\` 并配 \`covers:\` / \`watch:\`（写法见 \`${REPO_CLI_CMD} spec --help\`）。
 3. **极简全局红线（\`AGENTS.md\`）**：仅跨全仓且看代码推不出的硬约束（验收命令、构建暗坑、安全红线），保持一屏以内。
 4. **按需项目 Skill（\`.agents/skills/<name>/\`）**：不绑定单一目录的跨模块流程或外部 SDK 排障手册，长细节拆入同目录 \`references/\`。
 
@@ -101,7 +101,7 @@ export const TEMPLATE_AGY_HOOKS_JSON =
         PreInvocation: [
           {
             type: "command",
-            command: "tlx hook pre-invocation",
+            command: `${REPO_CLI_CMD} hook pre-invocation`,
             timeout: 10,
           },
         ],
@@ -111,7 +111,7 @@ export const TEMPLATE_AGY_HOOKS_JSON =
             hooks: [
               {
                 type: "command",
-                command: "tlx hook pre-tool-use",
+                command: `${REPO_CLI_CMD} hook pre-tool-use`,
                 timeout: 10,
               },
             ],
@@ -120,7 +120,7 @@ export const TEMPLATE_AGY_HOOKS_JSON =
         Stop: [
           {
             type: "command",
-            command: "tlx hook stop",
+            command: `${REPO_CLI_CMD} hook stop`,
             timeout: 10,
           },
         ],

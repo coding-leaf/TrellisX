@@ -46,9 +46,9 @@ test("hooks.json matcher glue integration covers every write/replace/command/swa
     assert.equal(matcherRe.test(toolName), true, `matcher must match ${toolName}`);
   }
 
-  assert.equal(parsed.trellisx.Stop[0]?.command, "tlx hook stop");
-  assert.match(TEMPLATE_AGENTS_MD, /tlx task create/);
-  assert.match(TEMPLATE_AGENTS_MD, /tlx task use/);
+  assert.equal(parsed.trellisx.Stop[0]?.command, "node .trellis/bin/cli.js hook stop");
+  assert.doesNotMatch(TEMPLATE_AGENTS_MD, /tlx task create/);
+  assert.doesNotMatch(TEMPLATE_AGENTS_MD, /tlx task use/);
   assert.doesNotMatch(TEMPLATE_AGENTS_MD, /tlx spec match/);
 });
 
@@ -63,7 +63,7 @@ test("1A Handoff: unbound session gets 1-line hint ONCE without lock, then tlx t
     const hint1 = handlePreInvocation(repo, { conversationId: "sess-B", cwd: repo, lastUserInput: "quick question" });
     const hintMsg = hint1.injectSteps?.[0]?.systemMessage?.systemMessage || "";
     assert.match(hintMsg, /checkout-fix \(planning\)/);
-    assert.match(hintMsg, /tlx task use/);
+    assert.match(hintMsg, /node \.trellis\/bin\/cli\.js task use/);
 
     const hint2 = handlePreInvocation(repo, { conversationId: "sess-B", cwd: repo, lastUserInput: "another question" });
     assert.deepEqual(hint2, {});
@@ -218,7 +218,7 @@ test("3A: normal git worktree is NOT exempted, USER_INPUT self-heals child regis
     assert.equal(fs.statSync(path.join(worktreeDir, ".git")).isFile(), true);
 
     // Normal worktree main session MUST still enforce planning lock (not blindly exempted!)
-    createTask(worktreeDir, "wt-task", "Worktree Task", "wt-main");
+    const wtTask = createTask(worktreeDir, "wt-task", "Worktree Task", "wt-main");
     const wtDeny = handlePreToolUse(worktreeDir, {
       conversationId: "wt-main",
       cwd: worktreeDir,
@@ -283,11 +283,7 @@ test("3A: normal git worktree is NOT exempted, USER_INPUT self-heals child regis
     assert.equal(path.resolve(resolvedRoot || ""), path.resolve(worktreeDir));
 
     // Clean start after switching to building
-    fs.writeFileSync(
-      path.join(worktreeDir, ".trellis/tasks", fs.readdirSync(path.join(worktreeDir, ".trellis/tasks"))[0], "plan.md"),
-      "# Plan\nDone.\n",
-      "utf8",
-    );
+    fs.writeFileSync(path.join(wtTask.absDir, "plan.md"), "# Plan\nDone.\n", "utf8");
     startTask(worktreeDir, "wt-task", { sessionId: "wt-main" });
     const wtAllow = handlePreToolUse(worktreeDir, {
       conversationId: "wt-main",
@@ -417,8 +413,8 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     });
     assert.equal(stop1.decision, "continue");
     assert.match(stop1.reason || "", /\.trellis\/spec\/auth\.md/);
-    assert.match(stop1.reason || "", /tlx spec check/);
-    assert.doesNotMatch(stop1.reason || "", /tlx spec ack/);
+    assert.match(stop1.reason || "", /node \.trellis\/bin\/cli\.js spec check/);
+    assert.doesNotMatch(stop1.reason || "", /spec ack/);
 
     // 5. Same fingerprint on next user turn (continuationActive reset to false) MUST deduplicate -> {}
     const stop2 = handleStop(repo, {
@@ -441,7 +437,7 @@ test("Stop hook: O(1) untouched fast-path, Swarm child-to-parent touch propagati
     });
     assert.equal(stop3.decision, "continue");
     assert.match(stop3.reason || "", /test\/auth\.test\.ts/);
-    assert.match(stop3.reason || "", /tlx diff-tests/);
+    assert.match(stop3.reason || "", /node \.trellis\/bin\/cli\.js diff-tests/);
 
     // 7. Swarm worker edits code -> worker's own Stop returns {}, parent Coordinator gets propagated touch!
     handlePreInvocation(repo, { conversationId: "swarm-coord", cwd: repo, lastUserInput: "!go run swarm" });
@@ -841,7 +837,7 @@ test("Cold-Start Turn Gate: blocks turn 1 unbound writes, unlocks turn 2, inheri
     });
     assert.equal(denyBeforeUse.decision, "deny");
     assert.match(denyBeforeUse.reason || "", /checkout-v2/);
-    assert.match(denyBeforeUse.reason || "", /tlx task use <slug>/);
+    assert.match(denyBeforeUse.reason || "", /node \.trellis\/bin\/cli\.js task use <slug>/);
 
     // Same turn: binding via useTask immediately unlocks building edits
     useTask(repo, "checkout-v2", "resume-sess");
@@ -1459,6 +1455,79 @@ test("Stop hook deduplicates test-diff alerts already audited by main-session tl
     });
     assert.equal(stopAfterNewDeletion.decision, "continue");
     assert.match(stopAfterNewDeletion.reason || "", /b\.test\.ts \[DELETED\]/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("standalone repo CLI (`node .trellis/bin/cli.js`) gets identical session bridging, plan gates, subagent guards, and user-scoped hints", () => {
+  const repo = makeRepo();
+  try {
+    // 1. Session bridging works for `node .trellis/bin/cli.js task/spec/diff-tests`
+    const bridgeTask = handlePreToolUse(repo, {
+      conversationId: "conv-local-cli",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "node .trellis/bin/cli.js task create demo-cli" } },
+    });
+    assert.equal(bridgeTask.decision, "allow");
+    assert.match(String(bridgeTask.overwrite?.CommandLine || ""), /TLX_SESSION_ID='conv-local-cli'/);
+
+    const bridgeSpec = handlePreToolUse(repo, {
+      conversationId: "conv-local-cli",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "node .trellis/bin/cli.js spec check" } },
+    });
+    assert.equal(bridgeSpec.decision, "allow");
+    assert.match(String(bridgeSpec.overwrite?.CommandLine || ""), /TLX_SESSION_ID='conv-local-cli'/);
+
+    // 2. Compound create + start via repo CLI is blocked
+    const denyCompound = handlePreToolUse(repo, {
+      conversationId: "conv-local-cli",
+      cwd: repo,
+      toolCall: {
+        name: "run_command",
+        args: {
+          CommandLine:
+            "node .trellis/bin/cli.js task create fast-bypass && node .trellis/bin/cli.js task start fast-bypass",
+        },
+      },
+    });
+    assert.equal(denyCompound.decision, "deny");
+    assert.match(denyCompound.reason || "", /Cannot chain/);
+
+    // 3. Same-turn start via repo CLI (and quoted `sh -c "..."`) is blocked
+    handlePreInvocation(repo, { conversationId: "conv-same-turn", cwd: repo, lastUserInput: "plan it" });
+    const created = createTask(repo, "repo-start", "Repo Start", "conv-same-turn");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nFilled.\n", "utf8");
+    const denySameTurn = handlePreToolUse(repo, {
+      conversationId: "conv-same-turn",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: "node .trellis/bin/cli.js task start repo-start" } },
+    });
+    assert.equal(denySameTurn.decision, "deny");
+    assert.match(denySameTurn.reason || "", /same turn/);
+
+    const denyQuotedShell = handlePreToolUse(repo, {
+      conversationId: "conv-same-turn",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: 'sh -c "node .trellis/bin/cli.js task start repo-start"' } },
+    });
+    assert.equal(denyQuotedShell.decision, "deny");
+    assert.match(denyQuotedShell.reason || "", /same turn/);
+
+    // 4. Unbound session hint only surfaces current user's active tasks, ignoring teammates' tasks
+    const otherRepo = makeRepo();
+    try {
+      createTask(otherRepo, "teammate-only", "Teammate Task", "teammate-sess", "other-teammate-xyz");
+      const unboundOut = handlePreInvocation(otherRepo, {
+        conversationId: "my-fresh-sess",
+        cwd: otherRepo,
+        lastUserInput: "hello",
+      });
+      assert.deepEqual(unboundOut, {});
+    } finally {
+      fs.rmSync(otherRepo, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

@@ -1,0 +1,10 @@
+{
+  "slug": "cold-start-turn-gate",
+  "dirName": "2026-12-01-cold-start-turn-gate",
+  "title": "冷启动跨轮门与 tlx-plan 防抢跑",
+  "status": "archived",
+  "createdAt": "2026-12-01T11:32:56.084Z",
+  "baseCommit": "248f42fe36eb145877fa1f71a0826bf3d3a0d7a49c3d176b64533937ba1ef29e",
+  "startedAt": "2026-12-01T11:37:35.435Z",
+  "archivedAt": "2026-12-01T11:54:33.689Z"
+}

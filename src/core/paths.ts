@@ -3,6 +3,12 @@ import path from "node:path";
 
 export const DIR_TRELLIS = ".trellis";
 export const DIR_RUNTIME = ".runtime";
+export const REPO_CLI_REL_PATH = `${DIR_TRELLIS}/bin/cli.js`;
+export const REPO_CLI_CMD = `node ${REPO_CLI_REL_PATH}`;
+
+export function repoCliCommand(repoRoot: string): string {
+  return fs.existsSync(path.join(repoRoot, REPO_CLI_REL_PATH)) ? REPO_CLI_CMD : "tlx";
+}
 
 export function toPosix(p: string): string {
   const replaced = p.replace(/\\/g, "/");

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix } from "../core/paths.js";
+import { DIR_RUNTIME, DIR_TRELLIS, equalsRelPath, isPathInside, relPosix, repoCliCommand } from "../core/paths.js";
 import {
   analyzeShellWrite,
   isChainedTaskCreateAndStart,
@@ -23,6 +23,7 @@ export interface WriteGuard {
   mode: WriteGuardMode;
   isChild: boolean;
   allowedAbsDirs: string[];
+  cliCmd?: string;
   taskSlug?: string;
   taskRelDir?: string;
   buildingSlugs?: string[];
@@ -112,12 +113,14 @@ export function isRepoCodeFileTarget(repoRoot: string, rawTarget: string, baseCw
 }
 
 export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
+  const cliCmd = repoCliCommand(ctx.repoRoot);
   if (ctx.activeTask && ctx.activeTask.status === "planning") {
     if (ctx.isChild) {
       return {
         mode: "planning-child",
         isChild: true,
         allowedAbsDirs: [path.resolve(ctx.repoRoot, ctx.activeTask.relDir, "research")],
+        cliCmd,
         taskSlug: ctx.activeTask.slug,
         taskRelDir: ctx.activeTask.relDir,
       };
@@ -129,6 +132,7 @@ export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
         path.resolve(ctx.repoRoot, ctx.activeTask.relDir),
         path.resolve(ctx.repoRoot, DIR_TRELLIS, DIR_RUNTIME),
       ],
+      cliCmd,
       taskSlug: ctx.activeTask.slug,
       taskRelDir: ctx.activeTask.relDir,
     };
@@ -139,6 +143,7 @@ export function resolveWriteGuard(ctx: WriteGuardContext): WriteGuard | null {
       mode: "cold-start",
       isChild: ctx.isChild,
       allowedAbsDirs: [path.resolve(ctx.repoRoot, DIR_TRELLIS)],
+      cliCmd,
       buildingSlugs: ctx.buildingSlugs ?? [],
     };
   }
@@ -155,17 +160,18 @@ export function buildWriteGuardDenyReason(
   targetDesc: string,
   verb: "editing" | "executing" | "launching" = "editing",
 ): string {
+  const cli = guard.cliCmd || "tlx";
   if (guard.mode === "cold-start") {
     const buildingSlugs = guard.buildingSlugs ?? [];
     const resumeHint =
       buildingSlugs.length > 0
-        ? ` If resuming an existing task (${buildingSlugs.join(", ")}), run \`tlx task use <slug>\` first to unlock immediately.`
+        ? ` If resuming an existing task (${buildingSlugs.join(", ")}), run \`${cli} task use <slug>\` first to unlock immediately.`
         : "";
     const actor = guard.isChild ? "Child/subagent write to" : "Editing";
     return (
       `[tlx cold-start gate] First turn without an active task is read-only; ${actor} ${targetDesc} is blocked. ` +
       `Do NOT bypass via shell commands/scripts. ` +
-      `For ambiguous or multi-module work, ask focused clarifying questions (with recommendations) or run \`tlx task create <slug>\`; ` +
+      `For ambiguous or multi-module work, ask focused clarifying questions (with recommendations) or run \`${cli} task create <slug>\`; ` +
       `for a clear small fix, state your planned change in 1-3 lines and wait for the user's next turn to unlock (or prefix prompt with \`!go\`).` +
       resumeHint
     );
@@ -180,7 +186,7 @@ export function buildWriteGuardDenyReason(
 
   return (
     `[tlx planning gate] Task "${guard.taskSlug}" is in planning phase; ${verb} ${targetDesc} is blocked. ` +
-    `Only "${guard.taskRelDir}/**" may be edited during planning. Present plan.md to the user and run \`tlx task start ${guard.taskSlug}\` after explicit approval in the next turn.`
+    `Only "${guard.taskRelDir}/**" may be edited during planning. Present plan.md to the user and run \`${cli} task start ${guard.taskSlug}\` after explicit approval in the next turn.`
   );
 }
 

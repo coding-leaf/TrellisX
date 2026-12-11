@@ -272,48 +272,91 @@ export function isGitMutationCommand(cmd: string): boolean {
   return false;
 }
 
+const SUBAGENT_FORBIDDEN_TASK_SUB_RE = /^(create|use|start|archive)$/i;
+const CMD_WRAPPER_TOKEN_RE = /^(?:npx|pnpx|exec|sudo|command|env|\/c|-c|&)$/i;
+const SHELL_INLINE_FLAG_RE = /^(?:-c|\/c|-command)$/i;
+const CLI_JS_SCRIPT_RE = /(?:^|[\\/])cli\.js$/i;
+const BRIDGEABLE_SUBCMD_RE = /^(?:task|spec|diff-tests)$/i;
+
+function extractTlxInvocationsFromSegment(rawSeg: string, depth: number = 0): string[][] {
+  if (depth > 2) return [];
+  const seg = stripLeadingEnvAssignments(rawSeg);
+  if (!seg) return [];
+  const tokens = tokenizeShellArgs(seg);
+  const found: string[][] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const bin = tokens[i].toLowerCase();
+    if (SHELL_INLINE_FLAG_RE.test(bin) && i + 1 < tokens.length && /\s/.test(tokens[i + 1])) {
+      for (const innerSeg of splitShellSegments(tokens[i + 1])) {
+        found.push(...extractTlxInvocationsFromSegment(innerSeg, depth + 1));
+      }
+      continue;
+    }
+
+    if (bin === "tlx" || bin === "tlx.cmd") {
+      if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) {
+        found.push(tokens.slice(i + 1));
+      }
+      continue;
+    }
+
+    if (/^node(?:\.exe)?$/i.test(bin) && i + 1 < tokens.length && CLI_JS_SCRIPT_RE.test(tokens[i + 1])) {
+      if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) {
+        found.push(tokens.slice(i + 2));
+      }
+    }
+  }
+
+  return found;
+}
+
+function collectTlxInvocations(cmd: string): string[][] {
+  const out: string[][] = [];
+  for (const seg of splitShellSegments(cmd)) {
+    out.push(...extractTlxInvocationsFromSegment(seg));
+  }
+  return out;
+}
+
 export function parseTlxTaskStartSlug(cmd: string): { isStart: boolean; slug?: string } {
-  const m = cmd.match(/\btlx\s+task\s+start\b(.*)$/s);
-  if (!m) return { isStart: false };
-  const tail = m[1].split(/&&|\|\||[;|\r\n]/)[0].trim();
-  if (!tail) return { isStart: true };
-  const { positional } = parseFlags(tokenizeShellArgs(tail));
-  return positional[0] ? { isStart: true, slug: positional[0] } : { isStart: true };
+  for (const args of collectTlxInvocations(cmd)) {
+    if (args[0]?.toLowerCase() !== "task" || args[1]?.toLowerCase() !== "start") continue;
+    const tail = args.slice(2);
+    if (tail.length === 0) return { isStart: true };
+    const { positional } = parseFlags(tail);
+    return positional[0] ? { isStart: true, slug: positional[0] } : { isStart: true };
+  }
+  return { isStart: false };
 }
 
 export function isChainedTaskCreateAndStart(cmd: string): boolean {
-  return /\btlx\s+task\s+create\b/.test(cmd);
+  for (const args of collectTlxInvocations(cmd)) {
+    if (args[0]?.toLowerCase() === "task" && args[1]?.toLowerCase() === "create") {
+      return true;
+    }
+  }
+  return false;
 }
 
-const SUBAGENT_FORBIDDEN_TASK_SUB_RE = /^(create|use|start|archive)$/i;
-const CMD_WRAPPER_TOKEN_RE = /^(?:npx|pnpx|exec|sudo|command|env|\/c|-c)$/i;
-
 export function matchSubagentForbiddenTaskCommand(cmd: string): string | null {
-  for (const rawSeg of splitShellSegments(cmd)) {
-    const seg = stripLeadingEnvAssignments(rawSeg);
-    if (!seg) continue;
-    const tokens = tokenizeShellArgs(seg);
-    for (let i = 0; i + 2 < tokens.length; i += 1) {
-      const bin = tokens[i].toLowerCase();
-      const isTlxBin =
-        bin === "tlx" ||
-        bin === "tlx.cmd" ||
-        (/(?:^|[\\/])cli\.js$/i.test(bin) && i > 0 && /^node(?:\.exe)?$/i.test(tokens[i - 1]));
-      if (!isTlxBin || tokens[i + 1].toLowerCase() !== "task") continue;
-      const sub = tokens[i + 2].toLowerCase();
-      if (!SUBAGENT_FORBIDDEN_TASK_SUB_RE.test(sub)) continue;
-      if (bin === "tlx" || bin === "tlx.cmd") {
-        if (i === 0 || CMD_WRAPPER_TOKEN_RE.test(tokens[i - 1])) return sub;
-      } else {
-        return sub;
-      }
+  for (const args of collectTlxInvocations(cmd)) {
+    if (args[0]?.toLowerCase() !== "task" || !args[1]) continue;
+    if (SUBAGENT_FORBIDDEN_TASK_SUB_RE.test(args[1])) {
+      return args[1].toLowerCase();
     }
   }
   return null;
 }
 
 export function shouldBridgeSessionCommand(cmd: string): boolean {
-  return /\btlx\s+(task|spec|diff-tests)\b/.test(cmd) && !cmd.includes("TLX_SESSION_ID");
+  if (cmd.includes("TLX_SESSION_ID")) return false;
+  for (const args of collectTlxInvocations(cmd)) {
+    if (args[0] && BRIDGEABLE_SUBCMD_RE.test(args[0])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function rewriteSessionCommand(

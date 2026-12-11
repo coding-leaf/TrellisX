@@ -1,4 +1,4 @@
-const BOOLEAN_FLAGS = new Set(["force", "f", "help", "h", "json"]);
+const BOOLEAN_FLAGS = new Set(["force", "f", "help", "h", "json", "strict", "with-agy"]);
 
 export function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];

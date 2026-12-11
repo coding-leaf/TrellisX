@@ -12,6 +12,7 @@ import {
   type SessionState,
 } from "./session.js";
 import { renderPlanTemplate } from "../templates/content.js";
+import { resolveUser } from "./user.js";
 
 export { readSessionState, resolveSessionId, sessionFilePath, writeSessionState, type SessionState };
 
@@ -21,11 +22,23 @@ export interface TaskRecord {
   slug: string;
   dirName: string;
   title: string;
+  owner?: string;
   status: TaskStatus;
   createdAt: string;
   baseCommit?: string | null;
   startedAt?: string;
   archivedAt?: string;
+}
+
+export interface ActiveTaskEntry {
+  relDir: string;
+  absDir: string;
+  record: TaskRecord;
+}
+
+export interface ListTasksOptions {
+  owner?: string;
+  includeUnowned?: boolean;
 }
 
 export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
@@ -43,52 +56,120 @@ function formatDatePrefix(d: Date = new Date()): string {
   return `${y}-${m}-${day}`;
 }
 
-export function listActiveTasks(repoRoot: string): Array<{ relDir: string; absDir: string; record: TaskRecord }> {
+export function listActiveTasks(repoRoot: string, options: ListTasksOptions = {}): ActiveTaskEntry[] {
   const root = tasksRootDir(repoRoot);
   if (!fs.existsSync(root)) return [];
 
-  const out: Array<{ relDir: string; absDir: string; record: TaskRecord }> = [];
+  const out: ActiveTaskEntry[] = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name === "archive" || entry.name.startsWith(".")) continue;
-    const absDir = path.join(root, entry.name);
-    const rec = readJson<TaskRecord>(path.join(absDir, "task.json"));
-    if (rec && rec.slug && rec.status && rec.status !== "archived") {
-      out.push({
-        relDir: toPosix(path.join(DIR_TRELLIS, "tasks", entry.name)),
-        absDir,
-        record: rec,
-      });
+    const entryAbs = path.join(root, entry.name);
+    const directRec = readJson<TaskRecord>(path.join(entryAbs, "task.json"));
+    if (directRec && directRec.slug && directRec.status) {
+      // Legacy flat layout: `.trellis/tasks/<YYYY-MM-DD>-<slug>/`
+      if (directRec.status !== "archived") {
+        out.push({
+          relDir: toPosix(path.join(DIR_TRELLIS, "tasks", entry.name)),
+          absDir: entryAbs,
+          record: directRec,
+        });
+      }
+      continue;
+    }
+
+    // Per-user layout: `.trellis/tasks/<owner>/<YYYY-MM-DD>-<slug>/`
+    for (const child of fs.readdirSync(entryAbs, { withFileTypes: true })) {
+      if (!child.isDirectory() || child.name.startsWith(".")) continue;
+      const childAbs = path.join(entryAbs, child.name);
+      const rec = readJson<TaskRecord>(path.join(childAbs, "task.json"));
+      if (rec && rec.slug && rec.status && rec.status !== "archived") {
+        out.push({
+          relDir: toPosix(path.join(DIR_TRELLIS, "tasks", entry.name, child.name)),
+          absDir: childAbs,
+          record: rec.owner ? rec : { ...rec, owner: entry.name },
+        });
+      }
     }
   }
-  return out.sort((a, b) => a.record.dirName.localeCompare(b.record.dirName));
+
+  const filtered = options.owner
+    ? out.filter((item) => {
+        if (item.record.owner === options.owner) return true;
+        return Boolean(options.includeUnowned && !item.record.owner);
+      })
+    : out;
+
+  return filtered.sort((a, b) => a.relDir.localeCompare(b.relDir));
+}
+
+function matchByOwnerQualified(all: ActiveTaskEntry[], clean: string): ActiveTaskEntry | null {
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length !== 2) return null;
+  const [ownerPart, taskPart] = parts;
+  return (
+    all.find(
+      (t) =>
+        t.record.owner === ownerPart &&
+        (t.record.slug === taskPart || t.record.dirName === taskPart),
+    ) ?? null
+  );
 }
 
 export function resolveActiveTask(
   repoRoot: string,
   slugOrDir?: string,
   sessionId?: string,
-): { relDir: string; absDir: string; record: TaskRecord } | null {
+  owner?: string,
+): ActiveTaskEntry | null {
   const all = listActiveTasks(repoRoot);
   if (slugOrDir) {
     const clean = toPosix(slugOrDir).replace(/\/+$/, "");
+
+    // 1. Exact relDir match (e.g. `.trellis/tasks/alice/2026-12-11-fix-auth`)
+    const exactRel = all.find((t) => t.relDir === clean);
+    if (exactRel) return exactRel;
+
+    // 2. Owner-qualified match (e.g. `alice/fix-auth` or `alice/2026-12-11-fix-auth`)
+    const qualified = matchByOwnerQualified(all, clean);
+    if (qualified) return qualified;
+
+    // 3. Match by slug or dirName, preferring current/explicit owner (+ legacy unowned)
     const base = path.posix.basename(clean);
-    return (
-      all.find(
-        (t) =>
-          t.record.slug === clean ||
-          t.record.dirName === clean ||
-          t.relDir === clean ||
-          t.record.dirName === base ||
-          t.record.slug === base,
-      ) ?? null
+    const matchesSlugOrDir = (t: ActiveTaskEntry): boolean =>
+      t.record.slug === clean ||
+      t.record.dirName === clean ||
+      t.record.slug === base ||
+      t.record.dirName === base;
+
+    const preferredOwner = owner ? resolveUser(repoRoot, owner).user : resolveUser(repoRoot).user;
+    const ownMatches = all.filter(
+      (t) => (t.record.owner === preferredOwner || !t.record.owner) && matchesSlugOrDir(t),
     );
+    if (ownMatches.length === 1) return ownMatches[0];
+    if (ownMatches.length > 1) {
+      const exactOwn = ownMatches.find((t) => t.record.owner === preferredOwner);
+      if (exactOwn) return exactOwn;
+    }
+
+    const anyMatches = all.filter(matchesSlugOrDir);
+    if (anyMatches.length === 1) return anyMatches[0];
+    if (anyMatches.length > 1) {
+      const labels = anyMatches.map((t) => (t.record.owner ? `${t.record.owner}/${t.record.slug}` : t.relDir));
+      throw new Error(
+        `Ambiguous task "${slugOrDir}" matches multiple owners: ${labels.join(", ")}. Specify <owner>/<slug>.`,
+      );
+    }
+    return null;
   }
 
   const sid = resolveSessionId(sessionId);
   const sess = readSessionState(repoRoot, sid);
   if (!sess.taskDir) return null;
   const norm = toPosix(sess.taskDir);
-  return all.find((t) => t.relDir === norm || t.record.dirName === path.posix.basename(norm)) ?? null;
+  const exact = all.find((t) => t.relDir === norm);
+  if (exact) return exact;
+  const baseMatches = all.filter((t) => t.record.dirName === path.posix.basename(norm));
+  return baseMatches.length === 1 ? baseMatches[0] : null;
 }
 
 export function createTask(
@@ -96,20 +177,22 @@ export function createTask(
   rawSlug: string,
   title?: string,
   sessionId?: string,
-): { relDir: string; absDir: string; record: TaskRecord } {
+  owner?: string,
+): ActiveTaskEntry {
   const slug = rawSlug.trim().toLowerCase();
   if (!SLUG_RE.test(slug)) {
     throw new Error(`Invalid slug "${rawSlug}". Use lowercase letters, digits, '-' or '_' (e.g. "fix-auth-timeout").`);
   }
 
-  const existing = listActiveTasks(repoRoot).find((t) => t.record.slug === slug);
+  const effectiveOwner = resolveUser(repoRoot, owner).user;
+  const existing = listActiveTasks(repoRoot, { owner: effectiveOwner }).find((t) => t.record.slug === slug);
   if (existing) {
-    throw new Error(`Active task with slug "${slug}" already exists at ${existing.relDir}`);
+    throw new Error(`Active task with slug "${slug}" already exists for user "${effectiveOwner}" at ${existing.relDir}`);
   }
 
   const dirName = `${formatDatePrefix()}-${slug}`;
-  const absDir = path.join(tasksRootDir(repoRoot), dirName);
-  const relDir = toPosix(path.join(DIR_TRELLIS, "tasks", dirName));
+  const absDir = path.join(tasksRootDir(repoRoot), effectiveOwner, dirName);
+  const relDir = toPosix(path.join(DIR_TRELLIS, "tasks", effectiveOwner, dirName));
 
   fs.mkdirSync(absDir, { recursive: true });
   const finalTitle = (title && title.trim()) || slug;
@@ -118,6 +201,7 @@ export function createTask(
     slug,
     dirName,
     title: finalTitle,
+    owner: effectiveOwner,
     status: "planning",
     createdAt: new Date().toISOString(),
     baseCommit,
@@ -134,17 +218,20 @@ export function createTask(
 /**
  * Binds an existing active task to the current session for Handoff continuation.
  * Deliberately does NOT alter task.json (preserves status & startedAt) and clears
- * planWrittenTurn so a fresh session approving & running `tlx task start` is not
+ * planWrittenTurn so a fresh session approving & running `task start` is not
  * blocked by a stale same-turn guard.
  */
 export function useTask(
   repoRoot: string,
   slugOrDir: string,
   sessionId?: string,
-): { relDir: string; absDir: string; record: TaskRecord } {
-  const found = resolveActiveTask(repoRoot, slugOrDir);
+  owner?: string,
+): ActiveTaskEntry {
+  const found = resolveActiveTask(repoRoot, slugOrDir, undefined, owner);
   if (!found) {
-    throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`tlx task list\` to inspect.`);
+    throw new Error(
+      `Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`node .trellis/bin/cli.js task list --all\` to inspect.`,
+    );
   }
 
   bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, "use");
@@ -184,14 +271,14 @@ export function isPlanPlaceholderUntouched(taskAbsDir: string): boolean {
 export function startTask(
   repoRoot: string,
   slugOrDir?: string,
-  options: { sessionId?: string } = {},
-): { relDir: string; absDir: string; record: TaskRecord } {
-  const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId);
+  options: { sessionId?: string; owner?: string } = {},
+): ActiveTaskEntry {
+  const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId, options.owner);
   if (!found) {
     throw new Error(
       slugOrDir
         ? `Task "${slugOrDir}" not found under .trellis/tasks/.`
-        : "No active task in this session. Pass a slug or run `tlx task create <slug>` / `tlx task use <slug>` first.",
+        : "No active task in this session. Pass a slug or run `task create <slug>` / `task use <slug>` first.",
     );
   }
 
@@ -226,8 +313,9 @@ export function archiveTask(
   repoRoot: string,
   slugOrDir?: string,
   sessionId?: string,
+  owner?: string,
 ): { archivedRelDir: string; indexRelPath: string; record: TaskRecord } {
-  const found = resolveActiveTask(repoRoot, slugOrDir, sessionId);
+  const found = resolveActiveTask(repoRoot, slugOrDir, sessionId, owner);
   if (!found) {
     throw new Error(
       slugOrDir
@@ -236,7 +324,8 @@ export function archiveTask(
     );
   }
 
-  const archiveRoot = path.join(tasksRootDir(repoRoot), "archive");
+  const archiveOwner = found.record.owner || resolveUser(repoRoot, owner).user;
+  const archiveRoot = path.join(tasksRootDir(repoRoot), "archive", archiveOwner);
   fs.mkdirSync(archiveRoot, { recursive: true });
 
   const { destName, destAbs } = resolveArchiveDest(archiveRoot, found.record.dirName);
@@ -244,11 +333,12 @@ export function archiveTask(
   // Move directory FIRST so an EPERM/EBUSY lock on Windows never leaves an active task corrupted as status=archived
   fs.renameSync(found.absDir, destAbs);
 
+  found.record.owner = archiveOwner;
   found.record.status = "archived";
   found.record.archivedAt = new Date().toISOString();
   writeJsonAtomic(path.join(destAbs, "task.json"), found.record);
 
-  // Append 1-line index entry (zero AI token cost, easy team/history lookup)
+  // Append 1-line per-user index entry (prevents cross-developer merge conflicts)
   const indexAbs = path.join(archiveRoot, "index.md");
   const hasDelivery = fs.existsSync(path.join(destAbs, "delivery.md"));
   const docLink = hasDelivery ? `[delivery.md](${destName}/delivery.md)` : `[plan.md](${destName}/plan.md)`;
@@ -258,7 +348,7 @@ export function archiveTask(
 
   if (!fs.existsSync(indexAbs)) {
     const header =
-      "# Archived Tasks Index\n\n| Date | Slug | Title | Artifact |\n| :--- | :--- | :--- | :--- |\n";
+      `# Archived Tasks Index (${archiveOwner})\n\n| Date | Slug | Title | Artifact |\n| :--- | :--- | :--- | :--- |\n`;
     fs.writeFileSync(indexAbs, header + row, "utf8");
   } else {
     fs.appendFileSync(indexAbs, row, "utf8");

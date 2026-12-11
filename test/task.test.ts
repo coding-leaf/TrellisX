@@ -7,7 +7,16 @@ import test from "node:test";
 import { parseFlags } from "../src/cli.js";
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
-import { archiveTask, createTask, readSessionState, resolveActiveTask, startTask, useTask } from "../src/core/task.js";
+import {
+  archiveTask,
+  createTask,
+  listActiveTasks,
+  readSessionState,
+  resolveActiveTask,
+  startTask,
+  useTask,
+} from "../src/core/task.js";
+import { clearLocalUser, resolveUser, setLocalUser } from "../src/core/user.js";
 
 function makeTempRepo(withGit = false): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-task-test-"));
@@ -29,6 +38,8 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
   try {
     const created = createTask(repo, "fix-auth", "Fix auth timeout", "sess-1");
     assert.equal(created.record.status, "planning");
+    assert.equal(created.record.owner, "test-user");
+    assert.match(created.relDir, /^\.trellis\/tasks\/test-user\/\d{4}-\d{2}-\d{2}-fix-auth$/);
     assert.ok(created.record.baseCommit && created.record.baseCommit.length >= 7);
     assert.ok(fs.existsSync(path.join(created.absDir, "plan.md")));
 
@@ -58,12 +69,94 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
     const created2 = createTask(repo, "fix-auth", "Fix auth round 2", "sess-1");
     fs.writeFileSync(path.join(created2.absDir, "plan.md"), "# Plan 2\n", "utf8");
     const archived2 = archiveTask(repo, "fix-auth", "sess-1");
-    assert.match(archived2.archivedRelDir, /-fix-auth-2$/);
+    assert.match(archived2.archivedRelDir, /^\.trellis\/tasks\/archive\/test-user\/\d{4}-\d{2}-\d{2}-fix-auth-2$/);
+    assert.equal(archived2.indexRelPath, ".trellis/tasks/archive/test-user/index.md");
 
     const indexContent = fs.readFileSync(path.join(repo, archived2.indexRelPath), "utf8");
     assert.match(indexContent, /\| \d{4}-\d{2}-\d{2} \| fix-auth \| Fix auth timeout \| \[delivery\.md\]\(/);
     assert.match(indexContent, /\| \d{4}-\d{2}-\d{2} \| fix-auth \| Fix auth round 2 \| \[plan\.md\]\(/);
   } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("multi-user identity resolution, per-user task isolation, disambiguation, per-user archive index, and legacy flat compatibility", () => {
+  const repo = makeTempRepo(true);
+  const prevEnvUser = process.env.TLX_USER;
+  delete process.env.TLX_USER;
+  try {
+    // 1. Git user.name auto-resolution ("Test User" -> "test-user")
+    assert.deepEqual(resolveUser(repo), { user: "test-user", source: "git" });
+
+    // Non-ASCII git user.name falls back to git user.email local-part
+    execFileSync("git", ["config", "user.name", "张三"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "zhangsan@example.com"], { cwd: repo, stdio: "ignore" });
+    assert.deepEqual(resolveUser(repo), { user: "zhangsan", source: "git" });
+
+    // Local override beats git, TLX_USER beats local, --user beats env; "archive" is reserved
+    assert.throws(() => setLocalUser(repo, "archive"), /reserved/);
+    setLocalUser(repo, "Alice");
+    assert.deepEqual(resolveUser(repo), { user: "alice", source: "local" });
+    process.env.TLX_USER = "env-bob";
+    assert.deepEqual(resolveUser(repo), { user: "env-bob", source: "env" });
+    assert.deepEqual(resolveUser(repo, "flag-carol"), { user: "flag-carol", source: "flag" });
+    delete process.env.TLX_USER;
+    assert.equal(clearLocalUser(repo), true);
+    assert.deepEqual(resolveUser(repo), { user: "zhangsan", source: "git" });
+
+    // 2. Alice and Bob can create the SAME slug concurrently without colliding
+    const aliceTask = createTask(repo, "fix-auth", "Alice Auth", "sess-a", "alice");
+    const bobTask = createTask(repo, "fix-auth", "Bob Auth", "sess-b", "bob");
+    assert.match(aliceTask.relDir, /^\.trellis\/tasks\/alice\/\d{4}-\d{2}-\d{2}-fix-auth$/);
+    assert.match(bobTask.relDir, /^\.trellis\/tasks\/bob\/\d{4}-\d{2}-\d{2}-fix-auth$/);
+
+    // Filtered listing vs --all
+    assert.equal(listActiveTasks(repo, { owner: "alice" }).length, 1);
+    assert.equal(listActiveTasks(repo, { owner: "bob" }).length, 1);
+    assert.equal(listActiveTasks(repo).length, 2);
+
+    // Disambiguation: owner preference, owner/slug, and ambiguity error for third user
+    assert.equal(resolveActiveTask(repo, "fix-auth", undefined, "alice")?.relDir, aliceTask.relDir);
+    assert.equal(resolveActiveTask(repo, "bob/fix-auth", undefined, "alice")?.relDir, bobTask.relDir);
+    assert.throws(() => resolveActiveTask(repo, "fix-auth", undefined, "charlie"), /Ambiguous task/);
+
+    // Unique teammate slug resolves directly for effortless handoff
+    const bobOnly = createTask(repo, "solo-bob", "Bob Solo", "sess-b2", "bob");
+    assert.equal(resolveActiveTask(repo, "solo-bob", undefined, "alice")?.relDir, bobOnly.relDir);
+
+    // Per-user archive index eliminates merge conflicts
+    const archivedAlice = archiveTask(repo, "alice/fix-auth", "sess-a", "alice");
+    const archivedBob = archiveTask(repo, "bob/fix-auth", "sess-b", "bob");
+    assert.equal(archivedAlice.indexRelPath, ".trellis/tasks/archive/alice/index.md");
+    assert.equal(archivedBob.indexRelPath, ".trellis/tasks/archive/bob/index.md");
+    assert.equal(fs.existsSync(path.join(repo, archivedAlice.indexRelPath)), true);
+    assert.equal(fs.existsSync(path.join(repo, archivedBob.indexRelPath)), true);
+
+    // 3. Legacy flat `.trellis/tasks/<date>-<slug>/` remains readable & usable
+    const legacyDir = path.join(repo, ".trellis/tasks/2026-01-01-legacy-fix");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify({
+        slug: "legacy-fix",
+        dirName: "2026-01-01-legacy-fix",
+        title: "Legacy Fix",
+        status: "building",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+    assert.equal(
+      resolveActiveTask(repo, "legacy-fix", undefined, "alice")?.relDir,
+      ".trellis/tasks/2026-01-01-legacy-fix",
+    );
+    assert.equal(
+      listActiveTasks(repo, { owner: "alice", includeUnowned: true }).some((t) => t.record.slug === "legacy-fix"),
+      true,
+    );
+  } finally {
+    if (prevEnvUser === undefined) delete process.env.TLX_USER;
+    else process.env.TLX_USER = prevEnvUser;
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

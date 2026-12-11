@@ -1,0 +1,10 @@
+{
+  "slug": "simplify-skills-and-distill",
+  "dirName": "2026-12-04-simplify-skills-and-distill",
+  "title": "Remove .trellis/skills layer, default .agents/hooks.json, and refine distillation",
+  "status": "archived",
+  "createdAt": "2026-12-04T01:37:14.297Z",
+  "baseCommit": "356ee62975e15f1d262c26a80577597d58919dccd77569ad9d221e50d50f03ad",
+  "startedAt": "2026-12-04T01:39:38.643Z",
+  "archivedAt": "2026-12-04T01:52:07.369Z"
+}
