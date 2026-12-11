@@ -4,11 +4,24 @@
 
 ---
 
+## 设计边界与工作流
+
+TrellisX 刻意**收束边界**，把重心放在能随前沿模型一起增值的确定性底座，而不做与模型对抗的猫鼠游戏：
+
+- **默认跨宿主、零 Hook 侵入**：用 `AGENTS.md`（含 3 行工作流硬路由，不维护独立 `workflow.md`）+ `.agents/skills/`（`tlx-plan` / `tlx-verify` / `tlx-distill`）+ CLI 阶段下一步指引串联工作流，适配 Claude Code / Codex / Cursor / Antigravity / CI。
+  - **轻量改动**：直接修改 → 跑验收命令 → 简短汇报。
+  - **复杂任务**：`tlx-plan` 对齐并 `task create` → 确认后 `task start` 编码 → 独立只读 `tlx-verify`（`diff-tests` / 可选 `spec check`）→ 提交后 `task archive`。
+  - **重复踩坑 / 纠偏**：`tlx-distill` 沉淀（确定性测试/Linter 优先，不写冗余文档）。
+- **可选极薄 Antigravity Hook（`--hooks`）**：只防糊涂误操作（`PreInvocation` 1 行状态/接力提示、显式 `planning` 期直观文件写护栏、简单 `TLX_SESSION_ID` 透传、`Stop` 轻量收尾审计），**明确不做** Shell AST 反绕过解析、不做无任务冷启动首轮锁、不偷读宿主私有日志。
+- **可选零开销 Spec**：能写成测试/Linter 的约束优先进代码；仅对看源码推不出的外部契约或路径暗坑启用 `.trellis/spec/`，无 Spec 时 O(1) 早退。
+
+---
+
 ## 仓库自带 vs 本机隔离
 
 | 层级 | 文件 / 能力 | 是否进 Git | 作用 |
 | :--- | :--- | :---: | :--- |
-| **仓内零安装运行时** | `.trellis/bin/`（约 100 KB，零依赖） | ✅ 进 Git | 任何机器 `clone` 后只需 Node >= 20，直接运行 `node .trellis/bin/cli.js <cmd>` |
+| **仓内零安装运行时** | `.trellis/bin/`（约 110 KB，零依赖） | ✅ 进 Git | 任何机器 `clone` 后只需 Node >= 20，直接运行 `node .trellis/bin/cli.js <cmd>` |
 | **红线路由与可选 Spec** | `AGENTS.md`、可选 `.trellis/spec/*.md` + `.ack.json` | ✅ 进 Git | 一屏红线含 3 行工作流路由；`spec` 为零开销可选能力（无 Spec 时 O(1) 早退，有 Spec 时按路径召回并由 CI `--strict` 防腐） |
 | **按人隔离的任务流** | `.trellis/tasks/<user>/`、`archive/<user>/index.md` | ✅ 进 Git | 跨设备/跨队友接力 `plan.md`；`create/use/start` 自带阶段下一步指引，按 `user` 分目录和归档索引零冲突 |
 | **内置 Skill 与可选 Hook** | `.agents/skills/`（默认）、`.agents/hooks.json`（`--hooks` 可选） | ✅ 进 Git | 默认跨宿主无 Hook 侵入；Antigravity 用户可按需 `tlx init --hooks` 启用极薄防糊涂 Hook |
@@ -27,7 +40,7 @@ cd TrellisX
 pnpm install && pnpm run build
 npm link
 
-# 默认：跨宿主通用自包含套件（不含 .agents/hooks.json，适配 Claude Code / Codex / Cursor / Antigravity）
+# 默认：跨宿主通用自包含套件（不含 .agents/hooks.json）
 cd <你的业务项目>
 tlx init
 ```
@@ -46,8 +59,9 @@ node .trellis/bin/cli.js diff-tests --base origin/main --strict
 ### 2. 初始化档位与无痛升级
 
 - **默认跨宿主套件**：`tlx init` —— 写入 `AGENTS.md`（含 3 行工作流路由）、`.trellis/.gitignore`、`.trellis/bin/`、`.trellis/tasks/` 与 `.agents/skills/tlx-{plan,verify,distill}/SKILL.md`，**默认不写入 `.agents/hooks.json`**。
-- **可选极薄 Antigravity Hook**：`tlx init --hooks` —— 在默认套件基础上写入/合并 `.agents/hooks.json`（仅提供 1 行任务状态提醒、`planning` 期直观文件写护栏与 `Stop` 轻量 Spec/断言审计；不做 Shell AST 拦截、无冷启动首轮锁）。首次拉取含 `.agents/hooks.json` 的仓库后，在 Antigravity 中执行一次 `/hooks` 信任并新开会话即可生效。
+- **可选极薄 Antigravity Hook**：`tlx init --hooks` —— 在默认套件基础上写入/合并 `.agents/hooks.json`（老仓 `.agent/hooks.json` 会就地合并，不重复生成）。首次拉取或更新 Hook 后，在 Antigravity 中执行一次 `/hooks` 信任并新开会话即可生效。
 - **只升级仓内运行时**：`tlx init --bin-only` —— 仅强制刷新 `.trellis/bin/` 并清理孤儿 `.js`，绝不触碰已定制的 `AGENTS.md`、Skill 与 Hook。
+- **从老版 TrellisX 完整升级**：`tlx init --hooks --force`（或跨宿主仓用 `tlx init --force`）—— 刷新 `.trellis/bin/`、`.trellis/.gitignore`、内置 Skill 与 Hook，**永不覆盖已有的 `AGENTS.md`**。
 - **极简模式**：`tlx init --minimal` —— 仅写入 `AGENTS.md` 与 `.trellis/.gitignore`（不嵌入 `.trellis/bin/` 与 `.agents/`）。
 
 ---
