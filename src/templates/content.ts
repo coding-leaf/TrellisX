@@ -23,7 +23,7 @@ export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
 ## 协同约定
 - 贴合周边代码风格，最小改动，不顺手重构无关文件；未经确认不执行 \`git push\` 或修改线上资源。
-- 有真实业务歧义先用大白话问清，意图清晰直接推进并实测验证。
+- 有真实业务歧义先用大白话问清，意图清晰直接推进；改完开头用 3 行大白话说清改了什么、怎么实测、残余隐患（无则写无）。
 `;
 
 export function renderPlanTemplate(title: string): string {
