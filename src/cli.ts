@@ -22,7 +22,7 @@ import { recordCliReviewedTestDiff, runAgyHook } from "./hooks/agy.js";
 
 export { parseFlags };
 
-const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.1 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
+const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.2 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
   tlx init [--hooks] [--bin-only] [--minimal] [--force]
