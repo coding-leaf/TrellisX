@@ -2,6 +2,8 @@ export const BOOLEAN_FLAGS = new Set([
     "force",
     "help",
     "minimal",
+    "hooks",
+    "bin-only",
     "strict",
     "clear",
     "all",

@@ -12,6 +12,8 @@ import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
 export interface InitOptions {
   force?: boolean;
   minimal?: boolean;
+  hooks?: boolean;
+  binOnly?: boolean;
 }
 
 export interface InitResult {
@@ -114,9 +116,27 @@ function writeIfMissingOrForce(
 export function initProject(repoRoot: string, options: InitOptions = {}): InitResult {
   const force = Boolean(options.force);
   const minimal = Boolean(options.minimal);
+  const hooks = Boolean(options.hooks);
+  const binOnly = Boolean(options.binOnly);
+  if (minimal && (hooks || binOnly)) {
+    throw new Error("--minimal cannot be combined with --hooks or --bin-only.");
+  }
+  if (binOnly && hooks) {
+    throw new Error("--bin-only cannot be combined with --hooks.");
+  }
   const created: string[] = [];
   const skipped: string[] = [];
   const warnings: string[] = [];
+
+  if (binOnly) {
+    embedStandaloneRuntime(repoRoot, true, created, skipped, warnings);
+    return {
+      created,
+      skipped,
+      warnings,
+      hooksPath: null,
+    };
+  }
 
   // AGENTS.md is user-owned project guidance: create when missing, never clobber on --force.
   writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, false, created, skipped);
@@ -150,6 +170,15 @@ export function initProject(repoRoot: string, options: InitOptions = {}): InitRe
       created,
       skipped,
     );
+  }
+
+  if (!hooks) {
+    return {
+      created,
+      skipped,
+      warnings,
+      hooksPath: null,
+    };
   }
 
   // Default to plural `.agents/hooks.json`; for legacy repos that only have `.agent/hooks.json`,

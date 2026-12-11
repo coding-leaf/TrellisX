@@ -2,6 +2,8 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "force",
   "help",
   "minimal",
+  "hooks",
+  "bin-only",
   "strict",
   "clear",
   "all",

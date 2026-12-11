@@ -1,27 +1,26 @@
 import { REPO_CLI_CMD } from "../core/paths.js";
 /**
  * Single source of truth for `.agents/hooks.json` (and legacy `.agent/hooks.json`) PreToolUse matcher.
- * Kept in sync with `classifyAgyTool()` in `src/hooks/agy-guard.ts` (verified by unit tests).
+ * Matches file-write (`edit`/`write`/`replace`) and command (`command`/`bash`) tools handled by `src/hooks/agy.ts`.
  */
-export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|create|delete|patch|command|bash|swarm|subagent|run_workflow).*";
+export const AGY_PRE_TOOL_USE_MATCHER = ".*(edit|write|replace|command|bash).*";
 export const TEMPLATE_AGENTS_MD = `# <项目名称>
 
 > 一句话说明项目定位与核心技术栈。
 
-## 验收命令（改完代码必跑）
-
-- 构建：\`<例如 pnpm build / go build ./...>\`
-- 测试：\`<例如 pnpm test / go test ./...>\`
-- 检查：\`<例如 pnpm lint>\`
+## 验收命令（改完必跑）
+- 构建：\`<例如 pnpm build>\` | 测试：\`<例如 pnpm test>\` | 检查：\`<例如 pnpm lint>\`
 
 ## 本项目真实暗坑（看代码推不出来的硬规则）
-
 - \`<示例：src/gen/ 为自动生成代码，不要手改>\`
-- \`<示例：所有共享类型只定义在 src/types/index.ts>\`
+
+## 工作流
+- 轻量改动（单文件、意图明确）：直接改 → 跑验收命令 → 简短汇报。
+- 复杂任务（跨模块、疑难排错、有取舍）：走 \`tlx-plan\` 与 \`task create\` → 确认后 \`task start\` 编码 → 独立只读 \`tlx-verify\` → 提交后 \`task archive\`。
+- 重复踩坑或用户纠偏：走 \`tlx-distill\`（优先沉淀为测试/Linter，不写冗余文档）。
 
 ## 协同约定
-
-- 贴合周边代码的风格、命名与注释密度，不顺手重构无关文件；未经确认不执行 \`git push\`、发版或修改线上资源。
+- 贴合周边代码风格，最小改动，不顺手重构无关文件；未经确认不执行 \`git push\` 或修改线上资源。
 - 有真实业务歧义先用大白话问清，意图清晰直接推进并实测验证。
 `;
 export function renderPlanTemplate(title) {
@@ -54,7 +53,7 @@ description: 涉及跨模块修改、复杂排错或有方案取舍时，配合 
 
 1. **先查证据再问人**：先读相关代码与测试（若项目存在 \`.trellis/spec/\`，顺手跑 \`${REPO_CLI_CMD} spec match <拟改动路径...>\`），代码能回答的事实不反问用户；复杂排查按需落盘同目录 \`research/*.md\`。
 2. **有真实分歧先对齐**：若产品意图、边界范围或方案取舍尚未明确，直接用大白话列出未决决策点（附基于源码的推荐选项与代价），等用户拍板后再敲定 \`plan.md\`。
-3. **意图清晰即落盘**：执行 \`${REPO_CLI_CMD} task create <slug>\` 按 \`plan.md\` 模板简明填写（填写后删除占位标记），多模块联动按需补图，小改动不必硬凑复杂结构；展示给用户确认，收到下一轮批准后再执行 \`${REPO_CLI_CMD} task start <slug>\` 解锁编码。
+3. **意图清晰即落盘**：执行 \`${REPO_CLI_CMD} task create <slug>\` 按 \`plan.md\` 模板简明填写（填写后删除占位标记），多模块联动按需补图，小改动不必硬凑复杂结构；展示给用户，用户确认后再执行 \`${REPO_CLI_CMD} task start <slug>\` 解锁编码。
 `,
     "tlx-verify": `---
 name: tlx-verify

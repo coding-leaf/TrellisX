@@ -127,7 +127,6 @@ export function resolveActiveTask(
   slugOrDir?: string,
   sessionId?: string,
   owner?: string,
-  options: { ignoreEnvUser?: boolean } = {},
 ): ActiveTaskEntry | null {
   const all = listActiveTasks(repoRoot);
   if (slugOrDir) {
@@ -149,9 +148,7 @@ export function resolveActiveTask(
       t.record.slug === base ||
       t.record.dirName === base;
 
-    const preferredOwner = owner
-      ? resolveUser(repoRoot, owner).user
-      : resolveUser(repoRoot, undefined, { ignoreEnv: options.ignoreEnvUser }).user;
+    const preferredOwner = resolveUser(repoRoot, owner).user;
     const ownMatches = all.filter(
       (t) => (t.record.owner === preferredOwner || !t.record.owner) && matchesSlugOrDir(t),
     );
@@ -223,16 +220,14 @@ export function createTask(
   writeJsonAtomic(path.join(absDir, "task.json"), record);
   fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
 
-  bindSessionToTask(repoRoot, sessionId, relDir, slug, "create");
+  bindSessionToTask(repoRoot, sessionId, relDir, slug);
 
   return { relDir, absDir, record };
 }
 
 /**
  * Binds an existing active task to the current session for Handoff continuation.
- * Deliberately does NOT alter task.json (preserves status & startedAt) and clears
- * planWrittenTurn so a fresh session approving & running `task start` is not
- * blocked by a stale same-turn guard.
+ * Deliberately does NOT alter task.json (preserves status & startedAt).
  */
 export function useTask(
   repoRoot: string,
@@ -247,7 +242,7 @@ export function useTask(
     );
   }
 
-  bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, "use");
+  bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug);
 
   return found;
 }
@@ -308,7 +303,7 @@ export function startTask(
   }
   writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
 
-  bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, "start");
+  bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug);
 
   return found;
 }

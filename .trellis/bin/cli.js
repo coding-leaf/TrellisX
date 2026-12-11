@@ -15,9 +15,12 @@ export { parseFlags };
 const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.1 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
-  tlx init [--minimal] [--force]
-      Default: full self-contained setup (AGENTS.md + .trellis/.gitignore + .trellis/bin/ + .agents/skills + .agents/hooks.json).
-      Pass --minimal to only write AGENTS.md and .trellis/.gitignore.
+  tlx init [--hooks] [--bin-only] [--minimal] [--force]
+      Default: cross-host self-contained kit (AGENTS.md + .trellis/.gitignore + .trellis/bin/ + .trellis/tasks/ + .agents/skills).
+      --hooks     Opt-in thin Antigravity hooks (.agents/hooks.json) in addition to the default kit.
+      --bin-only  Force-sync .trellis/bin/ runtime only without touching AGENTS.md, skills, or hooks.
+      --minimal   Only write AGENTS.md and .trellis/.gitignore.
+      --force     Overwrite managed files (never clobbers AGENTS.md).
 
   tlx user [<name> | --clear]
       Show, override (.trellis/.runtime/user), or clear the local developer user identity.
@@ -33,7 +36,7 @@ Usage:
       Deterministic scan of modified/deleted existing test assertions (resolves merge-base vs working tree)
 
   tlx hook <pre-invocation|pre-tool-use|stop>
-      Antigravity hook runner (invoked automatically via .agents/hooks.json)
+      Optional Antigravity hook runner (enabled via \`tlx init --hooks\`)
 `;
 const SPEC_HELP_TEXT = `TrellisX Spec — Optional path-bound gotchas & external contracts (.trellis/spec/*.md)
 
@@ -132,9 +135,14 @@ function main() {
     if (cmd === "init") {
         const { flags } = parseFlags(rest);
         const targetDir = process.cwd();
+        const minimal = Boolean(flags.minimal);
+        const hooks = Boolean(flags.hooks);
+        const binOnly = Boolean(flags["bin-only"]);
         const res = initProject(targetDir, {
             force: Boolean(flags.force || flags.f),
-            minimal: Boolean(flags.minimal),
+            minimal,
+            hooks,
+            binOnly,
         });
         console.log(`Initialized TrellisX in ${path.resolve(targetDir)}`);
         if (res.created.length > 0)
@@ -144,7 +152,7 @@ function main() {
         for (const w of res.warnings) {
             console.warn(`  Warning: ${w}`);
         }
-        if (!flags.minimal && fs.existsSync(path.join(targetDir, ".trellis/bin/cli.js"))) {
+        if (!minimal && fs.existsSync(path.join(targetDir, ".trellis/bin/cli.js"))) {
             console.log(`  Repo CLI (zero global install): ${REPO_CLI_CMD} <cmd>`);
         }
         if (res.hooksPath && res.created.includes(res.hooksPath)) {
@@ -254,11 +262,18 @@ function main() {
             const bound = useTask(repoRoot, slug, sessionId, explicitUser);
             const ownerTag = bound.record.owner ? `@${bound.record.owner} ` : "";
             console.log(`Attached session (${sessionId}) to: ${ownerTag}${bound.relDir} [${bound.record.status}]`);
+            if (bound.record.status === "planning") {
+                console.log(`Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`.`);
+            }
+            else if (bound.record.status === "building") {
+                console.log(`Next: implement per ${bound.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`);
+            }
             return;
         }
         if (sub === "start") {
             const started = startTask(repoRoot, positional[0], { sessionId, owner: explicitUser });
             console.log(`Started task: ${started.relDir} (status: ${started.record.status})`);
+            console.log(`Next: implement per ${started.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`);
             return;
         }
         if (sub === "current") {

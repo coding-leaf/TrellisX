@@ -2,121 +2,45 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
+const MAX_FINGERPRINTS = 20;
 export function resolveSessionId(explicit) {
-    const raw = explicit || process.env.TLX_SESSION_ID || "default";
-    return sanitizeSessionId(raw);
+    return sanitizeSessionId(explicit || process.env.TLX_SESSION_ID || "default");
 }
 export function sessionFilePath(repoRoot, sessionId) {
     return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);
 }
-export function readSessionState(repoRoot, sessionId) {
-    const sid = sanitizeSessionId(sessionId);
-    const existing = readJson(sessionFilePath(repoRoot, sid));
-    if (existing && typeof existing === "object") {
-        return {
-            sessionId: sid,
-            taskDir: typeof existing.taskDir === "string" ? existing.taskDir : null,
-            slug: typeof existing.slug === "string" ? existing.slug : null,
-            turnSeq: typeof existing.turnSeq === "number" ? existing.turnSeq : 0,
-            freeCycleStartTurn: typeof existing.freeCycleStartTurn === "number" && Number.isInteger(existing.freeCycleStartTurn)
-                ? existing.freeCycleStartTurn
-                : 1,
-            planWrittenTurn: typeof existing.planWrittenTurn === "number" ? existing.planWrittenTurn : null,
-            lastTurnFingerprint: typeof existing.lastTurnFingerprint === "string" ? existing.lastTurnFingerprint : null,
-            lastInjectedTurn: typeof existing.lastInjectedTurn === "number" ? existing.lastInjectedTurn : null,
-            lastInjectedStatusSig: typeof existing.lastInjectedStatusSig === "string" ? existing.lastInjectedStatusSig : null,
-            unboundHintShown: Boolean(existing.unboundHintShown),
-            updatedAt: typeof existing.updatedAt === "string" ? existing.updatedAt : new Date().toISOString(),
-        };
-    }
+function normalizeFingerprints(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    return raw.filter((v) => typeof v === "string" && v.length > 0).slice(-MAX_FINGERPRINTS);
+}
+function normalizeSessionState(sid, raw) {
+    const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
     return {
         sessionId: sid,
-        taskDir: null,
-        slug: null,
-        turnSeq: 0,
-        freeCycleStartTurn: 1,
-        planWrittenTurn: null,
-        lastTurnFingerprint: null,
-        lastInjectedTurn: null,
-        lastInjectedStatusSig: null,
-        unboundHintShown: false,
-        updatedAt: new Date().toISOString(),
+        taskDir: typeof obj?.taskDir === "string" ? obj.taskDir : null,
+        slug: typeof obj?.slug === "string" ? obj.slug : null,
+        lastInjectedStatusSig: typeof obj?.lastInjectedStatusSig === "string" ? obj.lastInjectedStatusSig : null,
+        unboundHintShown: Boolean(obj?.unboundHintShown),
+        touched: Boolean(obj?.touched),
+        stopFingerprints: normalizeFingerprints(obj?.stopFingerprints),
+        reviewedTestFingerprints: normalizeFingerprints(obj?.reviewedTestFingerprints),
+        updatedAt: typeof obj?.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
     };
 }
+export function readSessionState(repoRoot, sessionId) {
+    const sid = sanitizeSessionId(sessionId);
+    return normalizeSessionState(sid, readJson(sessionFilePath(repoRoot, sid)));
+}
 export function writeSessionState(repoRoot, state) {
+    state.stopFingerprints = state.stopFingerprints.slice(-MAX_FINGERPRINTS);
+    state.reviewedTestFingerprints = state.reviewedTestFingerprints.slice(-MAX_FINGERPRINTS);
     state.updatedAt = new Date().toISOString();
     writeJsonAtomic(sessionFilePath(repoRoot, state.sessionId), state);
 }
-export function isEstablishedMainSession(repoRoot, convId) {
-    if (!convId)
-        return false;
-    const sf = sessionFilePath(repoRoot, sanitizeSessionId(convId));
-    if (!fs.existsSync(sf))
-        return false;
-    const sess = readSessionState(repoRoot, convId);
-    return sess.turnSeq > 0 || Boolean(sess.taskDir);
-}
-export function isColdStartGateEnabled() {
-    const raw = (process.env.TLX_COLD_START_GATE || "").trim().toLowerCase();
-    return raw !== "0" && raw !== "false" && raw !== "off";
-}
-export function isColdStartBypassInput(input) {
-    if (typeof input !== "string")
-        return false;
-    return /^\s*!go(?:\s|$)/i.test(input);
-}
-export function isColdStartLocked(sess) {
-    if (!isColdStartGateEnabled())
-        return false;
-    return sess.turnSeq <= sess.freeCycleStartTurn;
-}
 export function computeInputFingerprint(input) {
     const trimmed = typeof input === "string" ? input.trim() : "";
-    if (!trimmed)
-        return null;
-    const digest = crypto.createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 16);
-    return `input:${digest}`;
-}
-/**
- * Advances turnSeq when a new turn fingerprint arrives and applies leading `!go` bypass.
- * - Missing turn evidence (`fingerprint === null`) initializes turnSeq=1 ("init") once and never
- *   increments on subsequent missing-evidence invocations.
- * - Upgrades in-place without incrementing when a turn transitions from `"init"` or `"input:<hash>"`
- *   to the same turn's `"step:<N>"` anchor (including Turn 1 `input:<hash> -> step:0`).
- * Mutates `sess` in place and returns whether any field changed.
- */
-export function advanceSessionTurn(sess, fingerprint, lastUserInput) {
-    let dirty = false;
-    if (fingerprint === null) {
-        if (sess.turnSeq === 0) {
-            sess.turnSeq = 1;
-            sess.lastTurnFingerprint = "init";
-            dirty = true;
-        }
-    }
-    else if (fingerprint !== sess.lastTurnFingerprint) {
-        const prev = sess.lastTurnFingerprint;
-        const sameTurnFromInit = sess.turnSeq === 1 && prev === "init" && (fingerprint === "step:0" || fingerprint.startsWith("input:"));
-        const sameTurnFirstStep = sess.turnSeq === 1 && Boolean(prev?.startsWith("input:")) && fingerprint === "step:0";
-        const curInputFp = computeInputFingerprint(lastUserInput);
-        const sameTurnInputToStep = Boolean(prev?.startsWith("input:")) &&
-            fingerprint.startsWith("step:") &&
-            curInputFp !== null &&
-            curInputFp === prev;
-        if (sameTurnFromInit || sameTurnFirstStep || sameTurnInputToStep) {
-            sess.lastTurnFingerprint = fingerprint;
-        }
-        else {
-            sess.turnSeq += 1;
-            sess.lastTurnFingerprint = fingerprint;
-        }
-        dirty = true;
-    }
-    if (isColdStartBypassInput(lastUserInput) && sess.freeCycleStartTurn >= sess.turnSeq) {
-        sess.freeCycleStartTurn = sess.turnSeq - 1;
-        dirty = true;
-    }
-    return dirty;
+    return trimmed ? crypto.createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 16) : null;
 }
 export function clearSessionStatusSig(sess) {
     if (sess.lastInjectedStatusSig === null)
@@ -129,27 +53,41 @@ export function markUnboundHintShown(repoRoot, sess) {
     writeSessionState(repoRoot, sess);
 }
 export function recordStatusInjection(repoRoot, sess, statusSig) {
-    sess.lastInjectedTurn = sess.turnSeq;
     sess.lastInjectedStatusSig = statusSig;
     writeSessionState(repoRoot, sess);
 }
-export function recordPlanWritten(repoRoot, sess) {
-    sess.planWrittenTurn = sess.turnSeq;
+export function markSessionTouched(repoRoot, sessionId) {
+    const sess = readSessionState(repoRoot, sessionId);
+    if (sess.touched)
+        return;
+    sess.touched = true;
     writeSessionState(repoRoot, sess);
 }
-export function bindSessionToTask(repoRoot, sessionId, taskRelDir, slug, mode) {
-    const sid = resolveSessionId(sessionId);
-    const sess = readSessionState(repoRoot, sid);
-    const normRelDir = toPosix(taskRelDir);
-    const switchingTask = toPosix(sess.taskDir || "") !== normRelDir;
-    sess.taskDir = normRelDir;
+function recordFingerprint(repoRoot, sessionId, field, fp) {
+    if (!fp)
+        return;
+    const sess = readSessionState(repoRoot, sessionId);
+    if (sess[field].includes(fp))
+        return;
+    sess[field] = [...sess[field], fp].slice(-MAX_FINGERPRINTS);
+    writeSessionState(repoRoot, sess);
+}
+export function hasSeenStopFingerprint(repoRoot, sessionId, fingerprint) {
+    return readSessionState(repoRoot, sessionId).stopFingerprints.includes(fingerprint);
+}
+export function recordStopFingerprint(repoRoot, sessionId, fingerprint) {
+    recordFingerprint(repoRoot, sessionId, "stopFingerprints", fingerprint);
+}
+export function hasReviewedTestDiffFingerprint(repoRoot, sessionId, fingerprint) {
+    return readSessionState(repoRoot, sessionId).reviewedTestFingerprints.includes(fingerprint);
+}
+export function recordReviewedTestDiffFingerprint(repoRoot, sessionId, fingerprint) {
+    recordFingerprint(repoRoot, sessionId, "reviewedTestFingerprints", fingerprint);
+}
+export function bindSessionToTask(repoRoot, sessionId, taskRelDir, slug) {
+    const sess = readSessionState(repoRoot, resolveSessionId(sessionId));
+    sess.taskDir = toPosix(taskRelDir);
     sess.slug = slug;
-    if (mode === "create") {
-        sess.planWrittenTurn = sess.turnSeq;
-    }
-    else if (mode === "use" && switchingTask) {
-        sess.planWrittenTurn = null;
-    }
     sess.lastInjectedStatusSig = null;
     writeSessionState(repoRoot, sess);
     return sess;
@@ -162,18 +100,15 @@ export function resetSessionsForArchivedTask(repoRoot, archivedTaskRelDir) {
     for (const f of fs.readdirSync(sessionsDir)) {
         if (!f.endsWith(".json"))
             continue;
-        const fp = path.join(sessionsDir, f);
-        const sess = readJson(fp);
-        if (sess && sess.taskDir && toPosix(sess.taskDir) === targetRel) {
-            const turnSeq = typeof sess.turnSeq === "number" && Number.isInteger(sess.turnSeq) ? sess.turnSeq : 0;
-            sess.sessionId = sess.sessionId || f.slice(0, -5);
-            sess.taskDir = null;
-            sess.slug = null;
-            sess.turnSeq = turnSeq;
-            sess.freeCycleStartTurn = Math.max(1, turnSeq + 1);
-            sess.planWrittenTurn = null;
-            sess.lastInjectedStatusSig = null;
-            writeSessionState(repoRoot, sess);
-        }
+        const raw = readJson(path.join(sessionsDir, f));
+        if (!raw || typeof raw.taskDir !== "string" || toPosix(raw.taskDir) !== targetRel)
+            continue;
+        const sid = sanitizeSessionId(typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId : f.slice(0, -5));
+        const sess = normalizeSessionState(sid, raw);
+        sess.taskDir = null;
+        sess.slug = null;
+        sess.lastInjectedStatusSig = null;
+        sess.touched = false;
+        writeSessionState(repoRoot, sess);
     }
 }

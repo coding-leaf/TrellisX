@@ -67,17 +67,15 @@ export function clearLocalUser(repoRoot) {
     fs.rmSync(fp, { force: true });
     return true;
 }
-export function resolveUser(repoRoot, explicit, options = {}) {
+export function resolveUser(repoRoot, explicit) {
     if (typeof explicit === "string" && explicit.trim()) {
         return { user: validateExplicitUserId(explicit), source: "flag" };
     }
-    if (!options.ignoreEnv) {
-        const envRaw = process.env.TLX_USER;
-        if (typeof envRaw === "string" && envRaw.trim()) {
-            const envUser = normalizeEnvUserId(envRaw);
-            if (envUser)
-                return { user: envUser, source: "env" };
-        }
+    const envRaw = process.env.TLX_USER;
+    if (typeof envRaw === "string" && envRaw.trim()) {
+        const envUser = normalizeEnvUserId(envRaw);
+        if (envUser)
+            return { user: envUser, source: "env" };
     }
     const localUser = readLocalUser(repoRoot);
     if (localUser) {

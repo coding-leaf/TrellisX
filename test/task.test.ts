@@ -52,18 +52,22 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
     assert.equal(started.record.status, "building");
     assert.ok(started.record.startedAt);
 
-    // Add delivery.md and archive (also verifies freeCycleStartTurn resets to turnSeq + 1)
+    // Add delivery.md and archive (also verifies session pointers and touched flag reset cleanly)
     const sessPath = path.join(repo, ".trellis/.runtime/sessions/sess-1.json");
     const sessPreArchive = readSessionState(repo, "sess-1");
-    assert.equal(sessPreArchive.freeCycleStartTurn, 1);
-    sessPreArchive.turnSeq = 6;
+    sessPreArchive.touched = true;
+    sessPreArchive.lastInjectedStatusSig = "fix-auth:building:abc";
     fs.writeFileSync(sessPath, JSON.stringify(sessPreArchive, null, 2), "utf8");
 
     fs.writeFileSync(path.join(created.absDir, "delivery.md"), "# Delivery\n", "utf8");
     const archived1 = archiveTask(repo, "fix-auth", "sess-1");
     assert.equal(archived1.record.status, "archived");
     assert.equal(resolveActiveTask(repo, undefined, "sess-1"), null);
-    assert.equal(readSessionState(repo, "sess-1").freeCycleStartTurn, 7);
+    const sessPostArchive = readSessionState(repo, "sess-1");
+    assert.equal(sessPostArchive.taskDir, null);
+    assert.equal(sessPostArchive.slug, null);
+    assert.equal(sessPostArchive.lastInjectedStatusSig, null);
+    assert.equal(sessPostArchive.touched, false);
 
     // Re-create same slug on the same day and archive a second time -> suffix -2 must not collide
     const created2 = createTask(repo, "fix-auth", "Fix auth round 2", "sess-1");
@@ -161,22 +165,19 @@ test("multi-user identity resolution, per-user task isolation, disambiguation, p
   }
 });
 
-test("useTask binds Handoff session without overwriting startedAt and preserves planWrittenTurn on same-task re-use", () => {
+test("useTask binds Handoff session without overwriting startedAt and clears lastInjectedStatusSig", () => {
   const repo = makeTempRepo(false);
   try {
     const created = createTask(repo, "handoff-demo", "Handoff Demo", "sess-A");
-    // Simulate turn 1 plan creation in sess-A
     const sessBefore = readSessionState(repo, "sess-A");
-    sessBefore.turnSeq = 1;
-    sessBefore.planWrittenTurn = 1;
-    // Re-running useTask on the SAME task in sess-A must NOT clear planWrittenTurn (no same-turn bypass!)
+    sessBefore.lastInjectedStatusSig = "stale-sig";
     fs.writeFileSync(
       path.join(repo, ".trellis/.runtime/sessions/sess-A.json"),
       JSON.stringify(sessBefore, null, 2),
       "utf8",
     );
     useTask(repo, "handoff-demo", "sess-A");
-    assert.equal(readSessionState(repo, "sess-A").planWrittenTurn, 1);
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, null);
 
     fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
     const started = startTask(repo, "handoff-demo", { sessionId: "sess-A" });
@@ -189,7 +190,8 @@ test("useTask binds Handoff session without overwriting startedAt and preserves 
 
     const sessB = readSessionState(repo, "sess-B");
     assert.equal(sessB.slug, "handoff-demo");
-    assert.equal(sessB.planWrittenTurn, null);
+    assert.equal(sessB.taskDir, bound.relDir);
+    assert.equal(sessB.lastInjectedStatusSig, null);
     assert.equal(resolveActiveTask(repo, undefined, "sess-B")?.record.slug, "handoff-demo");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

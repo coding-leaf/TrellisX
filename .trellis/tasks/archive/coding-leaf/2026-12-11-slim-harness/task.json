@@ -1,0 +1,11 @@
+{
+  "slug": "slim-harness",
+  "dirName": "2026-12-11-slim-harness",
+  "title": "收束边界：瘦身 Hook、解耦 Init 与 AGENTS 路由",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-11T03:45:31.530Z",
+  "baseCommit": "51b9c74150684d6e4e2282aa7355d910fe7428e9875e5793896df4abe2a67751",
+  "startedAt": "2026-12-11T03:48:35.276Z",
+  "archivedAt": "2026-12-11T04:18:50.768Z"
+}

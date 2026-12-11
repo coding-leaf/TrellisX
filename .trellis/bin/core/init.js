@@ -77,9 +77,26 @@ function writeIfMissingOrForce(repoRoot, relPath, content, force, created, skipp
 export function initProject(repoRoot, options = {}) {
     const force = Boolean(options.force);
     const minimal = Boolean(options.minimal);
+    const hooks = Boolean(options.hooks);
+    const binOnly = Boolean(options.binOnly);
+    if (minimal && (hooks || binOnly)) {
+        throw new Error("--minimal cannot be combined with --hooks or --bin-only.");
+    }
+    if (binOnly && hooks) {
+        throw new Error("--bin-only cannot be combined with --hooks.");
+    }
     const created = [];
     const skipped = [];
     const warnings = [];
+    if (binOnly) {
+        embedStandaloneRuntime(repoRoot, true, created, skipped, warnings);
+        return {
+            created,
+            skipped,
+            warnings,
+            hooksPath: null,
+        };
+    }
     // AGENTS.md is user-owned project guidance: create when missing, never clobber on --force.
     writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, false, created, skipped);
     writeIfMissingOrForce(repoRoot, `${DIR_TRELLIS}/.gitignore`, TEMPLATE_TRELLIS_GITIGNORE, force, created, skipped);
@@ -95,6 +112,14 @@ export function initProject(repoRoot, options = {}) {
     fs.mkdirSync(path.join(repoRoot, DIR_TRELLIS, "tasks"), { recursive: true });
     for (const [skillName, skillBody] of Object.entries(CORE_SKILLS)) {
         writeIfMissingOrForce(repoRoot, `.agents/skills/${skillName}/SKILL.md`, skillBody, force, created, skipped);
+    }
+    if (!hooks) {
+        return {
+            created,
+            skipped,
+            warnings,
+            hooksPath: null,
+        };
     }
     // Default to plural `.agents/hooks.json`; for legacy repos that only have `.agent/hooks.json`,
     // merge in-place to avoid registering duplicate hooks.

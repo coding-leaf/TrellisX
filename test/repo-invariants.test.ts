@@ -184,24 +184,10 @@ test("repo invariant: src/ module import graph is strictly acyclic and enforces 
       `Layering violation: ${node} transitively depends on hooks: ${leakedHooks.join(", ")}`,
     );
   }
-
-  // 3. Assert hook leaf layering: agy-guard.ts and shell.ts stay isolated from stateful/template modules
-  const guardDeps = reachableFrom(graph, "src/hooks/agy-guard.ts");
-  assert.equal(guardDeps.has("src/core/task.ts"), false, "agy-guard.ts must not depend on src/core/task.ts");
-  assert.equal(guardDeps.has("src/core/session.ts"), false, "agy-guard.ts must not depend on src/core/session.ts");
-  assert.equal(guardDeps.has("src/templates/content.ts"), false, "agy-guard.ts must not depend on templates/content.ts");
-  assert.equal(guardDeps.has("src/hooks/agy.ts"), false, "agy-guard.ts must not depend on src/hooks/agy.ts");
-
-  const shellDeps = reachableFrom(graph, "src/hooks/shell.ts");
-  assert.equal(shellDeps.has("src/hooks/agy-guard.ts"), false, "shell.ts must not depend on agy-guard.ts");
-  assert.equal(shellDeps.has("src/hooks/agy.ts"), false, "shell.ts must not depend on agy.ts");
-  assert.equal(shellDeps.has("src/core/task.ts"), false, "shell.ts must not depend on task.ts");
 });
 
 test("repo invariant: pure strategy modules perform zero disk or child-process I/O", () => {
   const pureModules = [
-    "src/hooks/agy-guard.ts",
-    "src/hooks/shell.ts",
     "src/core/flags.ts",
     "src/core/glob.ts",
   ];
@@ -301,7 +287,7 @@ test("repo invariant: .trellis/bin/ stays in exact sync with compiled src/ (LF-n
   assert.deepEqual(
     actualBinJs,
     expectedJs,
-    ".trellis/bin/ .js file list diverges from src/. Run `pnpm build && node dist/cli.js init --force`.",
+    ".trellis/bin/ .js file list diverges from src/. Run `pnpm build && node dist/cli.js init --bin-only`.",
   );
 
   const binPkgPath = path.join(binDir, "package.json");
@@ -337,7 +323,7 @@ test("repo invariant: .trellis/bin/ stays in exact sync with compiled src/ (LF-n
   assert.deepEqual(
     mismatched,
     [],
-    `Stale .trellis/bin/ file(s): ${mismatched.join(", ")}. Run \`pnpm build && node dist/cli.js init --force\`.`,
+    `Stale .trellis/bin/ file(s): ${mismatched.join(", ")}. Run \`pnpm build && node dist/cli.js init --bin-only\`.`,
   );
 });
 
