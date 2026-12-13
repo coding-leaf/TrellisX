@@ -13,6 +13,8 @@ export class AmbiguousTaskError extends Error {
     }
 }
 export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
+export const MAX_SLICE_FILES = 12;
+export const MAX_SLICE_TREE_ENTRIES = 12;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 export function tasksRootDir(repoRoot) {
     return path.join(repoRoot, DIR_TRELLIS, "tasks");
@@ -195,6 +197,92 @@ export function isPlanPlaceholderUntouched(taskAbsDir) {
     }
     return false;
 }
+const SKIP_SECTION_HEADING_RE = /不动区|风险|关联\s*Spec|后续切片|留待后续|暂不做|out\s+of\s+scope|deferred|non-goals/i;
+const SKIP_DEFERRED_LINE_RE = /^\s*(?:[-*+]|\d+\.)\s*(?:\*\*)?(?:留待后续|后续切片|暂不做|本片不做|(?:deferred|out\s+of\s+scope)\b)/i;
+const PLAN_FILE_PATH_RE = /(?:^|[\s`("['├└│─、，,])([A-Za-z0-9_.\-\/]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|sql|xml|yml|yaml|json|md|html|css|scss|vue|svelte|sh|ps1|http|example|properties|toml|gradle))\b/g;
+const META_PLAN_FILE_RE = /(?:^|\/)(?:plan|delivery)\.md$|(?:^|\/)task\.json$|(?:^|\/)cli\.js$|(?:^|\/)\.trellis\/spec\//i;
+const TREE_ENTRY_RE = /[├└]──\s+\S+/;
+export function analyzePlanScope(planText) {
+    const lines = planText.split(/\r?\n/);
+    const rawPaths = new Set();
+    let treeEntryCount = 0;
+    let fenceChar = null;
+    let fenceLen = 0;
+    let fenceLang = "";
+    let skipHeadingLevel = null;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+        if (fenceMatch) {
+            const marker = fenceMatch[1];
+            if (!fenceChar) {
+                fenceChar = marker[0];
+                fenceLen = marker.length;
+                fenceLang = (fenceMatch[2].trim().split(/\s+/)[0] ?? "").toLowerCase();
+                continue;
+            }
+            if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
+                fenceChar = null;
+                fenceLen = 0;
+                fenceLang = "";
+                continue;
+            }
+        }
+        if (!fenceChar) {
+            const headingMatch = line.match(/^(#{2,4})\s+(.+)$/);
+            if (headingMatch) {
+                const level = headingMatch[1].length;
+                if (skipHeadingLevel !== null && level <= skipHeadingLevel) {
+                    skipHeadingLevel = null;
+                }
+                if (skipHeadingLevel === null && SKIP_SECTION_HEADING_RE.test(headingMatch[2])) {
+                    skipHeadingLevel = level;
+                }
+                continue;
+            }
+            if (skipHeadingLevel !== null || SKIP_DEFERRED_LINE_RE.test(line)) {
+                continue;
+            }
+        }
+        else if (skipHeadingLevel !== null || fenceLang === "mermaid") {
+            continue;
+        }
+        if (TREE_ENTRY_RE.test(line)) {
+            treeEntryCount += 1;
+        }
+        for (const m of line.matchAll(PLAN_FILE_PATH_RE)) {
+            const candidate = m[1].replace(/^(?:\.\.?\/)+/, "");
+            if (!candidate || META_PLAN_FILE_RE.test(candidate)) {
+                continue;
+            }
+            rawPaths.add(candidate);
+        }
+    }
+    // Deduplicate bare filenames / shorter suffixes when a longer path ending with `/${p}` exists
+    const sorted = [...rawPaths].sort((a, b) => b.length - a.length || a.localeCompare(b));
+    const filePaths = [];
+    for (const candidate of sorted) {
+        const suffix = `/${candidate}`;
+        if (filePaths.some((existing) => existing.endsWith(suffix))) {
+            continue;
+        }
+        filePaths.push(candidate);
+    }
+    filePaths.sort();
+    const reasons = [];
+    if (filePaths.length > MAX_SLICE_FILES) {
+        reasons.push(`references ${filePaths.length} distinct file paths (soft limit: ${MAX_SLICE_FILES})`);
+    }
+    if (treeEntryCount > MAX_SLICE_TREE_ENTRIES) {
+        reasons.push(`contains ${treeEntryCount} directory-tree entries (soft limit: ${MAX_SLICE_TREE_ENTRIES})`);
+    }
+    return {
+        filePaths,
+        treeEntryCount,
+        exceedsLimit: reasons.length > 0,
+        reasons,
+    };
+}
 export function startTask(repoRoot, slugOrDir, options = {}) {
     const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId, options.owner);
     if (!found) {
@@ -205,6 +293,17 @@ export function startTask(repoRoot, slugOrDir, options = {}) {
     }
     if (isPlanPlaceholderUntouched(found.absDir)) {
         throw new Error(`Cannot start "${found.record.slug}": ${found.relDir}/plan.md still contains the untouched template placeholder (${PLAN_PLACEHOLDER_MARKER}). Fill in plan.md, present it to the user, and remove the placeholder first.`);
+    }
+    if (!options.large) {
+        const planPath = path.join(found.absDir, "plan.md");
+        const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : "";
+        const scope = analyzePlanScope(planText);
+        if (scope.exceedsLimit) {
+            const cli = repoCliCommand(repoRoot);
+            throw new Error(`Slice scope gate blocked "${found.record.slug}": ${found.relDir}/plan.md ${scope.reasons.join(" and ")}. ` +
+                `Split into smaller independently verifiable slices (keep this plan to Slice 1), ` +
+                `or rerun \`${cli} task start ${found.record.slug} --large\` if the user explicitly approved a large slice.`);
+        }
     }
     found.record.status = "building";
     if (!found.record.startedAt) {

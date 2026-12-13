@@ -1,0 +1,11 @@
+{
+  "slug": "slice-scope-gate",
+  "dirName": "2026-12-13-slice-scope-gate",
+  "title": "Add plan slice scope soft gate and finalize tlx-plan/distill",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-13T12:48:32.135Z",
+  "baseCommit": "ea0126031461080eecd4a7a1632cc13bec252852f35f437006916080edb1b8f3",
+  "startedAt": "2026-12-13T13:02:55.059Z",
+  "archivedAt": "2026-12-13T13:27:13.970Z"
+}

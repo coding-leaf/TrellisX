@@ -36,8 +36,9 @@ Usage:
       Show, override (.trellis/.runtime/user), or clear the local developer user identity.
       Auto-resolves: --user / TLX_USER -> .trellis/.runtime/user -> git config -> OS user -> default.
 
-  tlx task <create|use|start|current|list|archive> [--user <name>] [--all]
+  tlx task <create|use|start|current|list|archive> [--user <name>] [--all] [--large]
       Per-user task & plan.md workflow (.trellis/tasks/<user>/<date>-<slug>/ + per-user archive index).
+      start --large  Bypass slice scope soft gate after explicit user approval for a large slice.
 
   tlx spec [match|check|ack|--help]
       Optional path-bound Spec routing & content-hash staleness checks (run \`tlx spec --help\`)
@@ -308,7 +309,11 @@ function main(): void {
     }
 
     if (sub === "start") {
-      const started = startTask(repoRoot, positional[0], { sessionId, owner: explicitUser });
+      const started = startTask(repoRoot, positional[0], {
+        sessionId,
+        owner: explicitUser,
+        large: Boolean(flags.large),
+      });
       console.log(`Started task: ${started.relDir} (status: ${started.record.status})`);
       console.log(
         `Next: implement per ${started.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`,

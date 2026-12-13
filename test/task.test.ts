@@ -8,9 +8,12 @@ import { parseFlags } from "../src/cli.js";
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
 import {
+  analyzePlanScope,
   archiveTask,
   createTask,
   listActiveTasks,
+  MAX_SLICE_FILES,
+  MAX_SLICE_TREE_ENTRIES,
   readSessionState,
   resolveActiveTask,
   startTask,
@@ -312,5 +315,90 @@ test("flags parsing handles minimal/all/clear/-a, createTask rejects legacy unow
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(minimalRepo, { recursive: true, force: true });
+  }
+});
+
+test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sections, and allows explicit --large bypass", () => {
+  // 1. Excluded sections/lines (不动区, 留待后续切片, mermaid, .trellis/spec/) must NOT trigger false positives
+  const focusedPlan = [
+    "# Plan: Focused Slice",
+    "",
+    "## 本片目标与改动",
+    "- Modify `src/core/task.ts` (short ref: `core/task.ts`), `src/cli.ts`, `http/server.ts`, and `test/task.test.ts`.",
+    "- Reference `.trellis/spec/backend-standards.md` and `../../../../.trellis/spec/guide.md`.",
+    "- **留待后续切片**：`a1.ts`, `a2.ts`, `a3.ts`, `a4.ts`, `a5.ts`, `a6.ts`, `a7.ts`, `a8.ts`, `a9.ts`, `a10.ts`, `a11.ts`, `a12.ts`, `a13.ts`",
+    "",
+    "```mermaid title=flow",
+    "flowchart LR",
+    "  A[\"f1.java f2.java f3.java f4.java f5.java f6.java f7.java f8.java f9.java f10.java f11.java f12.java f13.java\"] --> B",
+    "```",
+    "",
+    "## 不动区与风险",
+    "### 风险项",
+    "- Do not touch `u1.ts`, `u2.ts`.",
+    "### 兼容说明",
+    "- Still untouched: `u3.ts`, `u4.ts`, `u5.ts`, `u6.ts`, `u7.ts`, `u8.ts`, `u9.ts`, `u10.ts`, `u11.ts`, `u12.ts`, `u13.ts`.",
+    "",
+    "## 验证方式",
+    "- Run `pnpm test` (`node .trellis/bin/cli.js diff-tests`).",
+    "",
+  ].join("\n");
+  const focusedScope = analyzePlanScope(focusedPlan);
+  assert.equal(focusedScope.exceedsLimit, false);
+  assert.deepEqual(focusedScope.filePaths, ["http/server.ts", "src/cli.ts", "src/core/task.ts", "test/task.test.ts"]);
+  assert.equal(focusedScope.treeEntryCount, 0);
+
+  // 2. Exceeding file threshold blocks startTask; exceeding tree-entry threshold also blocks
+  const manyFilesPlan = [
+    "# Plan: Too Many Files",
+    "",
+    "## 目标与改动",
+    ...Array.from({ length: MAX_SLICE_FILES + 1 }, (_, i) => `- Edit \`src/mod${i + 1}.ts\``),
+    "",
+  ].join("\n");
+  const manyFilesScope = analyzePlanScope(manyFilesPlan);
+  assert.equal(manyFilesScope.exceedsLimit, true);
+  assert.equal(manyFilesScope.filePaths.length, MAX_SLICE_FILES + 1);
+
+  const manyTreePlan = [
+    "# Plan: Giant Scaffold Tree",
+    "",
+    "## 目标与改动",
+    "```text",
+    "backend/",
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 2 }, (_, i) => `├── module-${i + 1}/`),
+    "```",
+    "",
+  ].join("\n");
+  const manyTreeScope = analyzePlanScope(manyTreePlan);
+  assert.equal(manyTreeScope.exceedsLimit, true);
+  assert.equal(manyTreeScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES + 2);
+
+  // 3. startTask enforces gate, keeps task in planning when blocked, and accepts --large via API & CLI
+  const repo = makeTempRepo(false);
+  try {
+    const t1 = createTask(repo, "mega-files", "Mega Files", "sess-mega");
+    fs.writeFileSync(path.join(t1.absDir, "plan.md"), manyFilesPlan, "utf8");
+
+    assert.throws(
+      () => startTask(repo, "mega-files", { sessionId: "sess-mega" }),
+      /Slice scope gate blocked "mega-files".*--large/,
+    );
+    assert.equal(resolveActiveTask(repo, "mega-files")?.record.status, "planning");
+
+    const startedLarge = startTask(repo, "mega-files", { sessionId: "sess-mega", large: true });
+    assert.equal(startedLarge.record.status, "building");
+
+    const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
+    fs.writeFileSync(path.join(t2.absDir, "plan.md"), manyTreePlan, "utf8");
+
+    const cliOut = execFileSync(
+      process.execPath,
+      [".trellis/bin/cli.js", "task", "start", "mega-tree", "--large", "--session", "sess-mega-cli"],
+      { cwd: repo, encoding: "utf8" },
+    );
+    assert.match(cliOut, /Started task: .*mega-tree \(status: building\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

@@ -7,6 +7,7 @@ export const BOOLEAN_FLAGS = new Set([
     "strict",
     "clear",
     "all",
+    "large",
 ]);
 export const SHORT_BOOLEAN_FLAGS = new Set(["f", "h", "a"]);
 export const VALUE_FLAGS = new Set(["base", "session", "title", "user"]);
