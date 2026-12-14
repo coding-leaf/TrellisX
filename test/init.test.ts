@@ -136,13 +136,18 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.ok(forced.created.includes(".agents/skills/tlx-plan/SKILL.md"));
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
+    assert.match(refreshedPlanSkill, /决策与理由/);
     assert.match(refreshedPlanSkill, /用户确认后再执行/);
     assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
     const refreshedVerifySkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-verify/SKILL.md"), "utf8");
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js diff-tests/);
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js spec check/);
+    assert.match(refreshedVerifySkill, /中途转向的取舍已回写 `plan\.md`/);
     assert.match(refreshedVerifySkill, /外审视角挑脆弱点/);
     assert.match(refreshedVerifySkill, /tlx-distill/);
+    const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
+    assert.match(refreshedDistillSkill, /watch: \[\]/);
+    assert.match(refreshedDistillSkill, /弃选原因与重评前提/);
     assert.equal(fs.readFileSync(path.join(repo, ".agents/skills/manual-custom/SKILL.md"), "utf8"), "# Manual\n");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

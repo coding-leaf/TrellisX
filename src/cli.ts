@@ -50,9 +50,9 @@ Usage:
       Optional Antigravity hook runner (enabled via \`tlx init --hooks\`)
 `;
 
-const SPEC_HELP_TEXT = `TrellisX Spec — Optional path-bound gotchas & external contracts (.trellis/spec/*.md)
+const SPEC_HELP_TEXT = `TrellisX Spec — Optional path-bound gotchas, external contracts & architectural decisions (.trellis/spec/*.md)
 
-Only write Specs for non-obvious external contracts or path-bound gotchas that cannot be inferred from reading source code.
+Only write Specs for non-obvious external contracts, path-bound gotchas, or counter-intuitive architectural decisions (include rejected alternatives & re-evaluation triggers) that cannot be inferred from reading source code.
 When no Specs exist under .trellis/spec/, \`tlx spec check\` / \`match\` short-circuit in O(1).
 
 Usage:
@@ -68,7 +68,7 @@ Frontmatter format (.trellis/spec/<domain>.md):
   ---
   covers:                 # routing globs for \`tlx spec match\` (omit for global cross-cutting Spec)
     - src/api/**/*.{ts,tsx}
-  watch:                  # optional staleness globs (default: covers; use \`watch: []\` for route-only)
+  watch:                  # optional staleness globs (default: covers; use \`watch: []\` for route-only decisions/ADR without ack)
     - src/api/types.ts
   ignore:                 # optional exclusions
     - "**/*.test.ts"

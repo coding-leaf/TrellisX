@@ -11,6 +11,7 @@ import {
   analyzePlanScope,
   archiveTask,
   createTask,
+  extractPlanHeadingTitle,
   listActiveTasks,
   MAX_SLICE_FILES,
   MAX_SLICE_TREE_ENTRIES,
@@ -398,6 +399,101 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
       { cwd: repo, encoding: "utf8" },
     );
     assert.match(cliOut, /Started task: .*mega-tree \(status: building\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("analyzePlanScope skips multi-line 决策与理由 bullets/sections while preserving sibling key-file bullets", () => {
+  const planWithDecisions = [
+    "# Plan: Decision Scope Isolation",
+    "",
+    "## 本片目标与改动",
+    "- Modify `src/core/task.ts`.",
+    "- **留待后续切片**：无",
+    "```text",
+    "├── active-dir-1/",
+    "└── active-dir-2/",
+    "```",
+    "",
+    "## 决策",
+    ...Array.from({ length: MAX_SLICE_FILES + 2 }, (_, i) => `- Rejected alternative \`legacy/opt${i + 1}.java\``),
+    "",
+    "## 关键文件与接力",
+    "- **关键文件**：`src/templates/content.ts`",
+    "- **决策与理由**：",
+    ...Array.from({ length: MAX_SLICE_FILES + 2 }, (_, i) => `  - 弃选 \`rejected/alt${i + 1}.ts\`（待 Boot4Starter.java 发布后重评）`),
+    "",
+    "  ```text",
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 3 }, (_, i) => `  ├── skipped-tree-${i + 1}/`),
+    "  ```",
+    "- **已确认决策**：不触碰 `old/a.ts`, `old/b.ts`",
+    "- **下一步**：补齐 `test/task.test.ts`",
+    "",
+  ].join("\n");
+
+  const scope = analyzePlanScope(planWithDecisions);
+  assert.equal(scope.exceedsLimit, false);
+  assert.equal(scope.treeEntryCount, 2);
+  assert.deepEqual(scope.filePaths, ["src/core/task.ts", "src/templates/content.ts", "test/task.test.ts"]);
+});
+
+test("archiveTask backfills readable title from plan.md # Plan heading when --title was omitted, handling non-regular headings safely", () => {
+  const repo = makeTempRepo(false);
+  try {
+    // 1. Standard `# Plan: <slug> (<Title with nested parens>)` unwraps outer parens cleanly
+    const t1 = createTask(repo, "m0-2-auth-context", undefined, "sess-t1");
+    assert.equal(t1.record.title, "m0-2-auth-context");
+    fs.writeFileSync(
+      path.join(t1.absDir, "plan.md"),
+      [
+        "```markdown",
+        "# Fake fenced heading",
+        "```",
+        "# Plan: m0-2-auth-context (M0.2 — 极简 JWT (HS256) | 即时吊销)",
+        "",
+        "Body.",
+      ].join("\n"),
+      "utf8",
+    );
+    const a1 = archiveTask(repo, "m0-2-auth-context", "sess-t1");
+    assert.equal(a1.record.title, "M0.2 — 极简 JWT (HS256) | 即时吊销");
+    const archivedJson1 = JSON.parse(fs.readFileSync(path.join(repo, a1.archivedRelDir, "task.json"), "utf8")) as {
+      title: string;
+    };
+    assert.equal(archivedJson1.title, "M0.2 — 极简 JWT (HS256) | 即时吊销");
+
+    // 2. Non-wrapping dual parens `(M0.2) — 极简 JWT (HS256)` must NOT strip mismatched outer parens
+    const pDual = path.join(repo, "dual-parens-plan.md");
+    fs.writeFileSync(pDual, "# Plan: m0-2-auth-context (M0.2) — 极简 JWT (HS256)\n", "utf8");
+    assert.equal(
+      extractPlanHeadingTitle(pDual, "m0-2-auth-context"),
+      "m0-2-auth-context (M0.2) — 极简 JWT (HS256)",
+    );
+
+    // 3. Separator prefix `# Plan: <slug> — <Title>` unwraps; bare `# Plan: <slug>` or `# Plan` returns null
+    const pSep = path.join(repo, "sep-plan.md");
+    fs.writeFileSync(pSep, "# Plan: `fix-login` — 修复登录态续期\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pSep, "fix-login"), "修复登录态续期");
+
+    const pSame = path.join(repo, "same-plan.md");
+    fs.writeFileSync(pSame, "# Plan: fix-login\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pSame, "fix-login"), null);
+
+    // 3b. Hyphenated prefix collision: `slug = "pre-tool"` must NOT slice `# Plan: pre-tool-use hook 优化` into `use hook 优化`
+    const pPrefix = path.join(repo, "prefix-plan.md");
+    fs.writeFileSync(pPrefix, "# Plan: pre-tool-use hook 优化\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pPrefix, "pre-tool"), "pre-tool-use hook 优化");
+
+    // 4. Explicit `--title` passed at createTask is never overwritten by plan.md H1
+    const tExplicit = createTask(repo, "explicit-slug", "Explicit CLI Title", "sess-t2");
+    fs.writeFileSync(path.join(tExplicit.absDir, "plan.md"), "# Plan: Plan Heading Title\n", "utf8");
+    const aExplicit = archiveTask(repo, "explicit-slug", "sess-t2");
+    assert.equal(aExplicit.record.title, "Explicit CLI Title");
+
+    const idx = fs.readFileSync(path.join(repo, a1.indexRelPath), "utf8");
+    assert.match(idx, /\| m0-2-auth-context \| M0\.2 — 极简 JWT \(HS256\) \\\| 即时吊销 \|/);
+    assert.match(idx, /\| explicit-slug \| Explicit CLI Title \|/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

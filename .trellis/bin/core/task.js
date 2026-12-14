@@ -197,11 +197,23 @@ export function isPlanPlaceholderUntouched(taskAbsDir) {
     }
     return false;
 }
-const SKIP_SECTION_HEADING_RE = /不动区|风险|关联\s*Spec|后续切片|留待后续|暂不做|out\s+of\s+scope|deferred|non-goals/i;
-const SKIP_DEFERRED_LINE_RE = /^\s*(?:[-*+]|\d+\.)\s*(?:\*\*)?(?:留待后续|后续切片|暂不做|本片不做|(?:deferred|out\s+of\s+scope)\b)/i;
+const SKIP_SECTION_HEADING_RE = /不动区|风险|决策与(?:理由|取舍)|已确认决策|^决策(?:$|[\s:：—–\-（(]|记录|说明|背景|取舍)|关联\s*Spec|后续切片|留待后续|暂不做|out\s+of\s+scope|deferred|non-goals|^decisions?\b/i;
+const SKIP_DEFERRED_LINE_RE = /^\s*(?:[-*+]|\d+\.)\s*(?:\*\*)?(?:留待后续|后续切片|暂不做|本片不做|决策与(?:理由|取舍)|已确认决策|(?:deferred|out\s+of\s+scope|confirmed\s+decisions?|decisions?\s*(?:&|and)\s*rationale)\b)/i;
 const PLAN_FILE_PATH_RE = /(?:^|[\s`("['├└│─、，,])([A-Za-z0-9_.\-\/]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|sql|xml|yml|yaml|json|md|html|css|scss|vue|svelte|sh|ps1|http|example|properties|toml|gradle))\b/g;
 const META_PLAN_FILE_RE = /(?:^|\/)(?:plan|delivery)\.md$|(?:^|\/)task\.json$|(?:^|\/)cli\.js$|(?:^|\/)\.trellis\/spec\//i;
 const TREE_ENTRY_RE = /[├└]──\s+\S+/;
+function countLeadingIndent(line) {
+    let cols = 0;
+    for (const ch of line) {
+        if (ch === " ")
+            cols += 1;
+        else if (ch === "\t")
+            cols += 2;
+        else
+            break;
+    }
+    return cols;
+}
 export function analyzePlanScope(planText) {
     const lines = planText.split(/\r?\n/);
     const rawPaths = new Set();
@@ -210,12 +222,16 @@ export function analyzePlanScope(planText) {
     let fenceLen = 0;
     let fenceLang = "";
     let skipHeadingLevel = null;
+    let skipItemIndent = null;
     for (const line of lines) {
         const trimmed = line.trim();
         const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
         if (fenceMatch) {
             const marker = fenceMatch[1];
             if (!fenceChar) {
+                if (skipItemIndent !== null && countLeadingIndent(line) <= skipItemIndent) {
+                    skipItemIndent = null;
+                }
                 fenceChar = marker[0];
                 fenceLen = marker.length;
                 fenceLang = (fenceMatch[2].trim().split(/\s+/)[0] ?? "").toLowerCase();
@@ -229,22 +245,41 @@ export function analyzePlanScope(planText) {
             }
         }
         if (!fenceChar) {
+            if (/^#\s+/.test(line)) {
+                skipHeadingLevel = null;
+                skipItemIndent = null;
+            }
             const headingMatch = line.match(/^(#{2,4})\s+(.+)$/);
             if (headingMatch) {
+                skipItemIndent = null;
                 const level = headingMatch[1].length;
                 if (skipHeadingLevel !== null && level <= skipHeadingLevel) {
                     skipHeadingLevel = null;
                 }
-                if (skipHeadingLevel === null && SKIP_SECTION_HEADING_RE.test(headingMatch[2])) {
+                if (skipHeadingLevel === null && SKIP_SECTION_HEADING_RE.test(headingMatch[2].trim())) {
                     skipHeadingLevel = level;
                 }
                 continue;
             }
-            if (skipHeadingLevel !== null || SKIP_DEFERRED_LINE_RE.test(line)) {
+            if (skipHeadingLevel !== null) {
+                continue;
+            }
+            if (trimmed === "") {
+                continue;
+            }
+            const indent = countLeadingIndent(line);
+            if (skipItemIndent !== null) {
+                if (indent > skipItemIndent) {
+                    continue;
+                }
+                skipItemIndent = null;
+            }
+            if (SKIP_DEFERRED_LINE_RE.test(line)) {
+                skipItemIndent = indent;
                 continue;
             }
         }
-        else if (skipHeadingLevel !== null || fenceLang === "mermaid") {
+        else if (skipHeadingLevel !== null || skipItemIndent !== null || fenceLang === "mermaid") {
             continue;
         }
         if (TREE_ENTRY_RE.test(line)) {
@@ -313,6 +348,76 @@ export function startTask(repoRoot, slugOrDir, options = {}) {
     bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug);
     return found;
 }
+function unwrapBalancedOuter(s, open, close) {
+    if (!s.startsWith(open) || !s.endsWith(close) || s.length <= 2)
+        return null;
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+        if (s[i] === open)
+            depth += 1;
+        else if (s[i] === close) {
+            depth -= 1;
+            if (depth === 0 && i < s.length - 1)
+                return null;
+            if (depth < 0)
+                return null;
+        }
+    }
+    return depth === 0 ? s.slice(1, -1).trim() : null;
+}
+export function extractPlanHeadingTitle(planPath, slug) {
+    if (!fs.existsSync(planPath))
+        return null;
+    const lines = fs.readFileSync(planPath, "utf8").split(/\r?\n/);
+    let fenceChar = null;
+    let fenceLen = 0;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+        if (fenceMatch) {
+            const marker = fenceMatch[1];
+            if (!fenceChar) {
+                fenceChar = marker[0];
+                fenceLen = marker.length;
+                continue;
+            }
+            if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
+                fenceChar = null;
+                fenceLen = 0;
+                continue;
+            }
+        }
+        if (fenceChar || !trimmed)
+            continue;
+        const h1Match = trimmed.match(/^#\s+(.+)$/);
+        if (!h1Match)
+            continue;
+        let raw = h1Match[1].trim().replace(/\s+#+\s*$/, "").trim();
+        if (/^plan$/i.test(raw))
+            return null;
+        raw = raw.replace(/^plan\s*[:：—–\-]\s*/i, "").trim();
+        if (!raw)
+            return null;
+        const unquoted = raw.replace(/^`([^`]+)`$/, "$1").trim();
+        if (!unquoted || unquoted.toLowerCase() === slug.toLowerCase() || /^plan$/i.test(unquoted)) {
+            return null;
+        }
+        const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const slugPrefixMatch = raw.match(new RegExp(`^(?:\`${escapedSlug}\`|${escapedSlug}(?![a-z0-9_-]))\\s*(.+)$`, "i"));
+        if (slugPrefixMatch) {
+            const rest = slugPrefixMatch[1].trim();
+            const unwrapped = (unwrapBalancedOuter(rest, "(", ")") ??
+                unwrapBalancedOuter(rest, "（", "）") ??
+                rest.match(/^[—–\-:：]\s*(.+)$/)?.[1] ??
+                "").trim();
+            if (unwrapped && unwrapped.toLowerCase() !== slug.toLowerCase()) {
+                return unwrapped;
+            }
+        }
+        return raw;
+    }
+    return null;
+}
 function resolveArchiveDest(archiveRoot, baseDirName) {
     let candidate = baseDirName;
     let suffix = 2;
@@ -335,6 +440,12 @@ export function archiveTask(repoRoot, slugOrDir, sessionId, owner) {
     const { destName, destAbs } = resolveArchiveDest(archiveRoot, found.record.dirName);
     // Move directory FIRST so an EPERM/EBUSY lock on Windows never leaves an active task corrupted as status=archived
     fs.renameSync(found.absDir, destAbs);
+    if (!found.record.title || found.record.title === found.record.slug) {
+        const extractedTitle = extractPlanHeadingTitle(path.join(destAbs, "plan.md"), found.record.slug);
+        if (extractedTitle) {
+            found.record.title = extractedTitle;
+        }
+    }
     found.record.owner = archiveOwner;
     found.record.status = "archived";
     found.record.archivedAt = new Date().toISOString();
@@ -343,7 +454,7 @@ export function archiveTask(repoRoot, slugOrDir, sessionId, owner) {
     const indexAbs = path.join(archiveRoot, "index.md");
     const hasDelivery = fs.existsSync(path.join(destAbs, "delivery.md"));
     const docLink = hasDelivery ? `[delivery.md](${destName}/delivery.md)` : `[plan.md](${destName}/plan.md)`;
-    const safeTitle = found.record.title.replace(/\|/g, "\\|");
+    const safeTitle = found.record.title.replace(/[\r\n]+/g, " ").replace(/\\?\|/g, "\\|");
     const dateStr = formatDatePrefix();
     const row = `| ${dateStr} | ${found.record.slug} | ${safeTitle} | ${docLink} |\n`;
     if (!fs.existsSync(indexAbs)) {
