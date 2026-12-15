@@ -30,8 +30,10 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const agentsMd = fs.readFileSync(path.join(repo, "AGENTS.md"), "utf8");
     assert.match(agentsMd, /## 工作流/);
     assert.match(agentsMd, /tlx-plan/);
+    assert.match(agentsMd, /tlx-build/);
     assert.match(agentsMd, /tlx-verify/);
     assert.match(agentsMd, /tlx-distill/);
+    assert.match(agentsMd, /KISS\/非必要不抽象/);
 
     const gitignore = fs.readFileSync(path.join(repo, ".trellis/.gitignore"), "utf8");
     assert.match(gitignore, /^\.runtime\/$/m);
@@ -52,7 +54,7 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.equal(fs.existsSync(path.join(repo, ".trellis/spec")), false);
     assert.equal(fs.existsSync(path.join(repo, ".agent")), false);
     assert.equal(fs.existsSync(path.join(repo, ".trellis/tasks")), true);
-    for (const name of ["tlx-plan", "tlx-verify", "tlx-distill"]) {
+    for (const name of ["tlx-plan", "tlx-build", "tlx-verify", "tlx-distill"]) {
       assert.equal(fs.existsSync(path.join(repo, `.agents/skills/${name}/SKILL.md`)), true);
     }
 
@@ -97,7 +99,7 @@ test("default initProject creates cross-host self-contained kit without .agents/
     );
     assert.match(
       startOut,
-      /Next: implement per .*\/plan\.md -> read-only tlx-verify \(run `node \.trellis\/bin\/cli\.js diff-tests` \/ `node \.trellis\/bin\/cli\.js spec check`\) -> commit & `node \.trellis\/bin\/cli\.js task archive demo-task`\./,
+      /Next: implement per .*\/plan\.md \(tlx-build\) -> read-only tlx-verify \(run `node \.trellis\/bin\/cli\.js diff-tests` \/ `node \.trellis\/bin\/cli\.js spec check`\) -> commit & `node \.trellis\/bin\/cli\.js task archive demo-task`\./,
     );
 
     const useBuildingOut = execFileSync(
@@ -107,7 +109,7 @@ test("default initProject creates cross-host self-contained kit without .agents/
     );
     assert.match(
       useBuildingOut,
-      /Next: implement per .*\/plan\.md -> read-only tlx-verify .*task archive demo-task/,
+      /Next: implement per .*\/plan\.md \(tlx-build\) -> read-only tlx-verify .*task archive demo-task/,
     );
 
     // Self-reinit via embedded CLI must NOT wipe `.trellis/bin/`
@@ -137,13 +139,22 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
     assert.match(refreshedPlanSkill, /决策与理由/);
+    assert.match(refreshedPlanSkill, /不顺手连撸后续切片/);
+    assert.match(refreshedPlanSkill, /互不重叠的文件组与共享契约/);
     assert.match(refreshedPlanSkill, /用户确认后再执行/);
     assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
+    assert.ok(forced.created.includes(".agents/skills/tlx-build/SKILL.md"));
+    const refreshedBuildSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-build/SKILL.md"), "utf8");
+    assert.match(refreshedBuildSkill, /执行 task start 后的切片编码实现时使用/);
+    assert.match(refreshedBuildSkill, /Red.*Green/s);
+    assert.match(refreshedBuildSkill, /独立手算字面量或固定 Fixture/);
+    assert.match(refreshedBuildSkill, /互不重叠的文件组与共享契约/);
     const refreshedVerifySkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-verify/SKILL.md"), "utf8");
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js diff-tests/);
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js spec check/);
     assert.match(refreshedVerifySkill, /中途转向的取舍已回写 `plan\.md`/);
     assert.match(refreshedVerifySkill, /外审视角挑脆弱点/);
+    assert.match(refreshedVerifySkill, /过度 Mock 内部依赖或用实现自证期望/);
     assert.match(refreshedVerifySkill, /tlx-distill/);
     const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
     assert.match(refreshedDistillSkill, /watch: \[\]/);

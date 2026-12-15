@@ -302,7 +302,7 @@ function main(): void {
         );
       } else if (bound.record.status === "building") {
         console.log(
-          `Next: implement per ${bound.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`,
+          `Next: implement per ${bound.relDir}/plan.md (tlx-build) -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`,
         );
       }
       return;
@@ -316,7 +316,7 @@ function main(): void {
       });
       console.log(`Started task: ${started.relDir} (status: ${started.record.status})`);
       console.log(
-        `Next: implement per ${started.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`,
+        `Next: implement per ${started.relDir}/plan.md (tlx-build) -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`,
       );
       return;
     }

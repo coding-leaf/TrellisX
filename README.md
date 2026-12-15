@@ -8,9 +8,9 @@
 
 TrellisX 刻意**收束边界**，把重心放在能随前沿模型一起增值的确定性底座，而不做与模型对抗的猫鼠游戏：
 
-- **默认跨宿主、零 Hook 侵入**：用 `AGENTS.md`（含 3 行工作流硬路由，不维护独立 `workflow.md`）+ `.agents/skills/`（`tlx-plan` / `tlx-verify` / `tlx-distill`）+ CLI 阶段下一步指引串联工作流，适配 Claude Code / Codex / Cursor / Antigravity / CI。
+- **默认跨宿主、零 Hook 侵入**：用 `AGENTS.md`（含 3 行工作流硬路由，不维护独立 `workflow.md`）+ `.agents/skills/`（`tlx-plan` / `tlx-build` / `tlx-verify` / `tlx-distill`）+ CLI 阶段下一步指引串联工作流，适配 Claude Code / Codex / Cursor / Antigravity / CI。
   - **轻量改动**：直接修改 → 跑验收命令 → 简短汇报。
-  - **复杂任务**：`tlx-plan` 对齐并 `task create` → 确认后 `task start` 编码 → 独立只读 `tlx-verify`（`diff-tests` / 可选 `spec check`）→ 提交后 `task archive`。
+  - **复杂任务**：`tlx-plan` 对齐并 `task create` → 确认后 `task start` 按 `tlx-build` 编码 → 独立只读 `tlx-verify`（`diff-tests` / 可选 `spec check`）→ 提交后 `task archive`。
   - **重复踩坑 / 纠偏**：`tlx-distill` 沉淀（确定性测试/Linter 优先，不写冗余文档）。
 - **可选极薄 Antigravity Hook（`--hooks`）**：只防糊涂误操作（`PreInvocation` 1 行状态/接力提示、显式 `planning` 期直观文件写护栏、简单 `TLX_SESSION_ID` 透传、`Stop` 轻量收尾审计），**明确不做** Shell AST 反绕过解析、不做无任务冷启动首轮锁、不偷读宿主私有日志。
 - **可选零开销 Spec**：能写成测试/Linter 的约束优先进代码；仅对看源码推不出的外部契约或路径暗坑启用 `.trellis/spec/`，无 Spec 时 O(1) 早退。
@@ -58,7 +58,7 @@ node .trellis/bin/cli.js diff-tests --base origin/main --strict
 
 ### 2. 初始化档位与无痛升级
 
-- **默认跨宿主套件**：`tlx init` —— 写入 `AGENTS.md`（含 3 行工作流路由）、`.trellis/.gitignore`、`.trellis/bin/`、`.trellis/tasks/` 与 `.agents/skills/tlx-{plan,verify,distill}/SKILL.md`，**默认不写入 `.agents/hooks.json`**。
+- **默认跨宿主套件**：`tlx init` —— 写入 `AGENTS.md`（含 3 行工作流路由）、`.trellis/.gitignore`、`.trellis/bin/`、`.trellis/tasks/` 与 `.agents/skills/tlx-{plan,build,verify,distill}/SKILL.md`，**默认不写入 `.agents/hooks.json`**。
 - **可选极薄 Antigravity Hook**：`tlx init --hooks` —— 在默认套件基础上写入/合并 `.agents/hooks.json`（老仓 `.agent/hooks.json` 会就地合并，不重复生成）。首次拉取或更新 Hook 后，在 Antigravity 中执行一次 `/hooks` 信任并新开会话即可生效。
 - **只升级仓内运行时**：`tlx init --bin-only` —— 仅强制刷新 `.trellis/bin/` 并清理孤儿 `.js`，绝不触碰已定制的 `AGENTS.md`、Skill 与 Hook。
 - **从老版 TrellisX 完整升级**：`tlx init --hooks --force`（或跨宿主仓用 `tlx init --force`）—— 刷新 `.trellis/bin/`、`.trellis/.gitignore`、内置 Skill 与 Hook，**永不覆盖已有的 `AGENTS.md`**。

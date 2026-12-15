@@ -267,7 +267,7 @@ function main() {
                 console.log(`Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`.`);
             }
             else if (bound.record.status === "building") {
-                console.log(`Next: implement per ${bound.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`);
+                console.log(`Next: implement per ${bound.relDir}/plan.md (tlx-build) -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`);
             }
             return;
         }
@@ -278,7 +278,7 @@ function main() {
                 large: Boolean(flags.large),
             });
             console.log(`Started task: ${started.relDir} (status: ${started.record.status})`);
-            console.log(`Next: implement per ${started.relDir}/plan.md -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`);
+            console.log(`Next: implement per ${started.relDir}/plan.md (tlx-build) -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${started.record.slug}\`.`);
             return;
         }
         if (sub === "current") {

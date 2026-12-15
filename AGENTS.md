@@ -5,5 +5,5 @@
 - 协作：真歧义先大白话问清；改完开头用 3 行大白话说清改了什么、怎么实测，无隐患写无。
 - 路由：
   - 轻改：直改 → 实测 → 汇报。
-  - 复杂：`tlx-plan` + `task create/start` → 只读 `tlx-verify` → `task archive`。
+  - 复杂：`tlx-plan` → `task create/start`(`tlx-build`) → 只读 `tlx-verify` → `task archive`。
   - 复发/纠偏：`tlx-distill`。

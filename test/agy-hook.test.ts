@@ -65,6 +65,10 @@ test("PreInvocation: unbound 1-line hint once, bound status injection, same-inpu
     startTask(repo, "checkout-fix", { sessionId: "sess-A" });
     assert.match(handlePreInvocation(repo, { conversationId: "sess-A", cwd: repo, lastUserInput: "revise" }).injectSteps?.[0]?.systemMessage.systemMessage || "", /status=building/);
     assert.deepEqual(handlePreInvocation(repo, { conversationId: "sess-A", cwd: repo, lastUserInput: "revise" }), {});
+    const buildingPointerMsg =
+      handlePreInvocation(repo, { conversationId: "sess-A", cwd: repo, lastUserInput: "start coding" }).injectSteps?.[0]?.systemMessage.systemMessage || "";
+    assert.match(buildingPointerMsg, /implement per plan\.md \(tlx-build\) -> read-only tlx-verify/);
+    assert.equal(buildingPointerMsg.split("\n").length, 2);
 
     // Archive clears stale signature
     archiveTask(repo, "checkout-fix", "sess-A");
