@@ -1,10 +1,28 @@
-const BOOLEAN_FLAGS = new Set(["force", "f", "help", "h", "json"]);
+export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
+  "force",
+  "help",
+  "minimal",
+  "hooks",
+  "bin-only",
+  "strict",
+  "clear",
+  "all",
+  "large",
+]);
+
+export const SHORT_BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["f", "h", "a"]);
+
+export const VALUE_FLAGS: ReadonlySet<string> = new Set(["base", "session", "title", "user"]);
 
 export function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i];
+    if (tok === "--") {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
     if (tok.startsWith("--")) {
       const body = tok.slice(2);
       const eqIdx = body.indexOf("=");
@@ -20,7 +38,7 @@ export function parseFlags(args: string[]): { positional: string[]; flags: Recor
       } else {
         flags[body] = true;
       }
-    } else if (tok === "-f" || tok === "-h") {
+    } else if (tok.length === 2 && tok.startsWith("-") && SHORT_BOOLEAN_FLAGS.has(tok.slice(1))) {
       flags[tok.slice(1)] = true;
     } else {
       positional.push(tok);

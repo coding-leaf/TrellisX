@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -248,6 +248,7 @@ test("zero-spec repo short-circuits checkSpecs and matchSpecs without emitting u
     const checkRes = checkSpecs(repo);
     assert.deepEqual(checkRes, {
       stale: [],
+      unacked: [],
       unmappedAreas: [],
       checkedCount: 0,
       routeOnlySpecs: [],
@@ -321,6 +322,65 @@ test("ackSpecs supports atomic multi-path ack, deduplicates paths, and rejects a
       res.map((r) => r.specRelPath),
       [".trellis/spec/backend/api.md", ".trellis/spec/frontend/ui.md"],
     );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("spec check --strict fails on unacked, modified-without-reack, and stale watched specs; passes when acked or zero/route-only specs", () => {
+  const repo = makeGitRepo();
+  const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+  const runCli = (args: string[]) =>
+    spawnSync(process.execPath, [cliPath, ...args], { cwd: repo, encoding: "utf8" });
+
+  try {
+    // 1. Watched spec exists with NO .ack.json yet (even though git-fallback sees no changed files!) -> --strict MUST fail
+    const missingAckCheck = checkSpecs(repo);
+    assert.equal(missingAckCheck.stale.length, 0);
+    assert.deepEqual(missingAckCheck.unacked, [{ spec: ".trellis/spec/backend/api.md", reason: "missing-ack" }]);
+
+    const nonStrictMissing = runCli(["spec", "check"]);
+    assert.equal(nonStrictMissing.status, 0);
+
+    const strictMissing = runCli(["spec", "check", "--strict"]);
+    assert.equal(strictMissing.status, 1);
+    assert.match(strictMissing.stdout, /missing-ack/);
+
+    // 2. Also add a route-only spec (watch: []) -> must NOT require ack
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/backend/route-only.md"),
+      "---\ncovers:\n  - src/api/**\nwatch: []\n---\n# Route Only\n",
+      "utf8",
+    );
+
+    // 3. Ack the watched spec -> --strict now exits 0
+    ackSpec(repo, "backend/api.md");
+    const strictClean = runCli(["spec", "check", "--strict"]);
+    assert.equal(strictClean.status, 0);
+
+    // 4. Modify watched code without ack -> stale -> --strict exits 1
+    fs.writeFileSync(path.join(repo, "src/api/routes/user.ts"), "export const v = 2;\n", "utf8");
+    const strictStale = runCli(["spec", "check", "--strict"]);
+    assert.equal(strictStale.status, 1);
+    assert.match(strictStale.stdout, /may be stale/);
+
+    // 5. Modify Spec + code and commit together WITHOUT re-running ack -> spec-modified -> --strict MUST fail (shallow CI safety)
+    fs.appendFileSync(path.join(repo, ".trellis/spec/backend/api.md"), "\n- v2 contract\n", "utf8");
+    git(repo, "add", "src/api/routes/user.ts", ".trellis/spec/backend/api.md");
+    git(repo, "commit", "-m", "update code and spec without re-ack");
+
+    const modifiedCheck = checkSpecs(repo);
+    assert.equal(modifiedCheck.stale.length, 0);
+    assert.deepEqual(modifiedCheck.unacked, [{ spec: ".trellis/spec/backend/api.md", reason: "spec-modified" }]);
+
+    const strictModified = runCli(["spec", "check", "--strict"]);
+    assert.equal(strictModified.status, 1);
+    assert.match(strictModified.stdout, /spec-modified/);
+
+    // 6. Re-ack -> --strict exits 0 again
+    ackSpec(repo, "backend/api.md");
+    const strictReacked = runCli(["spec", "check", "--strict"]);
+    assert.equal(strictReacked.status, 0);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

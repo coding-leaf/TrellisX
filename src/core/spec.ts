@@ -9,7 +9,7 @@ import {
   listTrackedAndUntrackedFiles,
 } from "./git.js";
 import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
-import { DIR_TRELLIS, readJson, relPosix, toPosix, writeJsonAtomic } from "./paths.js";
+import { DIR_TRELLIS, readJson, relPosix, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 
 export interface SpecDoc {
   relPath: string;
@@ -40,8 +40,14 @@ export interface StaleSpecEntry {
   changedFiles: string[];
 }
 
+export interface UnackedSpecEntry {
+  spec: string;
+  reason: "missing-ack" | "spec-modified";
+}
+
 export interface SpecCheckResult {
   stale: StaleSpecEntry[];
+  unacked: UnackedSpecEntry[];
   unmappedAreas: string[];
   checkedCount: number;
   routeOnlySpecs: string[];
@@ -414,6 +420,7 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
   if (specs.length === 0) {
     return {
       stale: [],
+      unacked: [],
       unmappedAreas: [],
       checkedCount: 0,
       routeOnlySpecs: [],
@@ -433,6 +440,7 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
   const allRepoFiles = listCandidateRepoFiles(repoRoot, gitAvailable);
 
   const stale: StaleSpecEntry[] = [];
+  const unacked: UnackedSpecEntry[] = [];
 
   for (const spec of watchedSpecs) {
     const watchPatterns = getEffectiveWatch(spec);
@@ -453,7 +461,12 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
       continue;
     }
 
-    // No ack yet OR Spec itself was edited since last ack -> invalidate old ack and fall back to spec's last git commit
+    // No ack yet OR Spec itself was edited since last ack -> record as unacked (strict mode fails on this
+    // so shallow CI clones cannot silently miss staleness), and keep git-fallback for non-strict local hints.
+    unacked.push({
+      spec: spec.relPath,
+      reason: ack ? "spec-modified" : "missing-ack",
+    });
     const note = ack ? "spec edited since last ack; fell back to spec last git commit" : undefined;
     if (!gitAvailable) {
       if (ack) {
@@ -510,6 +523,7 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
 
   return {
     stale,
+    unacked,
     unmappedAreas: Array.from(unmappedSet).sort(),
     checkedCount: watchedSpecs.length,
     routeOnlySpecs,
@@ -525,7 +539,7 @@ export interface AckSpecResult {
 
 export function ackSpecs(repoRoot: string, specArgs: string[]): AckSpecResult[] {
   if (specArgs.length === 0) {
-    throw new Error("Usage: tlx spec ack <spec-path> [spec-path...]");
+    throw new Error(`Usage: ${repoCliCommand(repoRoot)} spec ack <spec-path> [spec-path...]`);
   }
 
   const specs = discoverSpecs(repoRoot);

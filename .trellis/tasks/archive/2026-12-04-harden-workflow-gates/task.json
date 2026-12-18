@@ -1,0 +1,10 @@
+{
+  "slug": "harden-workflow-gates",
+  "dirName": "2026-12-04-harden-workflow-gates",
+  "title": "Harden workflow gates against turn-2 bypass, fingerprint race, and child/shell leaks",
+  "status": "archived",
+  "createdAt": "2026-12-04T03:48:31.188Z",
+  "baseCommit": "5476f067d56a376949ec5cc8c08dea3d58118920b6e9435d827e576f80844da8",
+  "startedAt": "2026-12-04T03:52:45.979Z",
+  "archivedAt": "2026-12-04T06:57:40.426Z"
+}

@@ -7,7 +7,20 @@ import test from "node:test";
 import { parseFlags } from "../src/cli.js";
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
-import { archiveTask, createTask, readSessionState, resolveActiveTask, startTask, useTask } from "../src/core/task.js";
+import {
+  analyzePlanScope,
+  archiveTask,
+  createTask,
+  extractPlanHeadingTitle,
+  listActiveTasks,
+  MAX_SLICE_FILES,
+  MAX_SLICE_TREE_ENTRIES,
+  readSessionState,
+  resolveActiveTask,
+  startTask,
+  useTask,
+} from "../src/core/task.js";
+import { clearLocalUser, resolveUser, setLocalUser } from "../src/core/user.js";
 
 function makeTempRepo(withGit = false): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-task-test-"));
@@ -29,6 +42,8 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
   try {
     const created = createTask(repo, "fix-auth", "Fix auth timeout", "sess-1");
     assert.equal(created.record.status, "planning");
+    assert.equal(created.record.owner, "test-user");
+    assert.match(created.relDir, /^\.trellis\/tasks\/test-user\/\d{4}-\d{2}-\d{2}-fix-auth$/);
     assert.ok(created.record.baseCommit && created.record.baseCommit.length >= 7);
     assert.ok(fs.existsSync(path.join(created.absDir, "plan.md")));
 
@@ -41,24 +56,29 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
     assert.equal(started.record.status, "building");
     assert.ok(started.record.startedAt);
 
-    // Add delivery.md and archive (also verifies freeCycleStartTurn resets to turnSeq + 1)
+    // Add delivery.md and archive (also verifies session pointers and touched flag reset cleanly)
     const sessPath = path.join(repo, ".trellis/.runtime/sessions/sess-1.json");
     const sessPreArchive = readSessionState(repo, "sess-1");
-    assert.equal(sessPreArchive.freeCycleStartTurn, 1);
-    sessPreArchive.turnSeq = 6;
+    sessPreArchive.touched = true;
+    sessPreArchive.lastInjectedStatusSig = "fix-auth:building:abc";
     fs.writeFileSync(sessPath, JSON.stringify(sessPreArchive, null, 2), "utf8");
 
     fs.writeFileSync(path.join(created.absDir, "delivery.md"), "# Delivery\n", "utf8");
     const archived1 = archiveTask(repo, "fix-auth", "sess-1");
     assert.equal(archived1.record.status, "archived");
     assert.equal(resolveActiveTask(repo, undefined, "sess-1"), null);
-    assert.equal(readSessionState(repo, "sess-1").freeCycleStartTurn, 7);
+    const sessPostArchive = readSessionState(repo, "sess-1");
+    assert.equal(sessPostArchive.taskDir, null);
+    assert.equal(sessPostArchive.slug, null);
+    assert.equal(sessPostArchive.lastInjectedStatusSig, null);
+    assert.equal(sessPostArchive.touched, false);
 
     // Re-create same slug on the same day and archive a second time -> suffix -2 must not collide
     const created2 = createTask(repo, "fix-auth", "Fix auth round 2", "sess-1");
     fs.writeFileSync(path.join(created2.absDir, "plan.md"), "# Plan 2\n", "utf8");
     const archived2 = archiveTask(repo, "fix-auth", "sess-1");
-    assert.match(archived2.archivedRelDir, /-fix-auth-2$/);
+    assert.match(archived2.archivedRelDir, /^\.trellis\/tasks\/archive\/test-user\/\d{4}-\d{2}-\d{2}-fix-auth-2$/);
+    assert.equal(archived2.indexRelPath, ".trellis/tasks/archive/test-user/index.md");
 
     const indexContent = fs.readFileSync(path.join(repo, archived2.indexRelPath), "utf8");
     assert.match(indexContent, /\| \d{4}-\d{2}-\d{2} \| fix-auth \| Fix auth timeout \| \[delivery\.md\]\(/);
@@ -68,22 +88,100 @@ test("3-state task lifecycle + baseCommit + placeholder gate + same-day slug col
   }
 });
 
-test("useTask binds Handoff session without overwriting startedAt and preserves planWrittenTurn on same-task re-use", () => {
+test("multi-user identity resolution, per-user task isolation, disambiguation, per-user archive index, and legacy flat compatibility", () => {
+  const repo = makeTempRepo(true);
+  const prevEnvUser = process.env.TLX_USER;
+  delete process.env.TLX_USER;
+  try {
+    // 1. Git user.name auto-resolution ("Test User" -> "test-user")
+    assert.deepEqual(resolveUser(repo), { user: "test-user", source: "git" });
+
+    // Non-ASCII git user.name falls back to git user.email local-part
+    execFileSync("git", ["config", "user.name", "张三"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "zhangsan@example.com"], { cwd: repo, stdio: "ignore" });
+    assert.deepEqual(resolveUser(repo), { user: "zhangsan", source: "git" });
+
+    // Local override beats git, TLX_USER beats local, --user beats env; "archive" is reserved
+    assert.throws(() => setLocalUser(repo, "archive"), /reserved/);
+    setLocalUser(repo, "Alice");
+    assert.deepEqual(resolveUser(repo), { user: "alice", source: "local" });
+    process.env.TLX_USER = "env-bob";
+    assert.deepEqual(resolveUser(repo), { user: "env-bob", source: "env" });
+    assert.deepEqual(resolveUser(repo, "flag-carol"), { user: "flag-carol", source: "flag" });
+    delete process.env.TLX_USER;
+    assert.equal(clearLocalUser(repo), true);
+    assert.deepEqual(resolveUser(repo), { user: "zhangsan", source: "git" });
+
+    // 2. Alice and Bob can create the SAME slug concurrently without colliding
+    const aliceTask = createTask(repo, "fix-auth", "Alice Auth", "sess-a", "alice");
+    const bobTask = createTask(repo, "fix-auth", "Bob Auth", "sess-b", "bob");
+    assert.match(aliceTask.relDir, /^\.trellis\/tasks\/alice\/\d{4}-\d{2}-\d{2}-fix-auth$/);
+    assert.match(bobTask.relDir, /^\.trellis\/tasks\/bob\/\d{4}-\d{2}-\d{2}-fix-auth$/);
+
+    // Filtered listing vs --all
+    assert.equal(listActiveTasks(repo, { owner: "alice" }).length, 1);
+    assert.equal(listActiveTasks(repo, { owner: "bob" }).length, 1);
+    assert.equal(listActiveTasks(repo).length, 2);
+
+    // Disambiguation: owner preference, owner/slug, and ambiguity error for third user
+    assert.equal(resolveActiveTask(repo, "fix-auth", undefined, "alice")?.relDir, aliceTask.relDir);
+    assert.equal(resolveActiveTask(repo, "bob/fix-auth", undefined, "alice")?.relDir, bobTask.relDir);
+    assert.throws(() => resolveActiveTask(repo, "fix-auth", undefined, "charlie"), /Ambiguous task/);
+
+    // Unique teammate slug resolves directly for effortless handoff
+    const bobOnly = createTask(repo, "solo-bob", "Bob Solo", "sess-b2", "bob");
+    assert.equal(resolveActiveTask(repo, "solo-bob", undefined, "alice")?.relDir, bobOnly.relDir);
+
+    // Per-user archive index eliminates merge conflicts
+    const archivedAlice = archiveTask(repo, "alice/fix-auth", "sess-a", "alice");
+    const archivedBob = archiveTask(repo, "bob/fix-auth", "sess-b", "bob");
+    assert.equal(archivedAlice.indexRelPath, ".trellis/tasks/archive/alice/index.md");
+    assert.equal(archivedBob.indexRelPath, ".trellis/tasks/archive/bob/index.md");
+    assert.equal(fs.existsSync(path.join(repo, archivedAlice.indexRelPath)), true);
+    assert.equal(fs.existsSync(path.join(repo, archivedBob.indexRelPath)), true);
+
+    // 3. Legacy flat `.trellis/tasks/<date>-<slug>/` remains readable & usable
+    const legacyDir = path.join(repo, ".trellis/tasks/2026-01-01-legacy-fix");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify({
+        slug: "legacy-fix",
+        dirName: "2026-01-01-legacy-fix",
+        title: "Legacy Fix",
+        status: "building",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+    assert.equal(
+      resolveActiveTask(repo, "legacy-fix", undefined, "alice")?.relDir,
+      ".trellis/tasks/2026-01-01-legacy-fix",
+    );
+    assert.equal(
+      listActiveTasks(repo, { owner: "alice", includeUnowned: true }).some((t) => t.record.slug === "legacy-fix"),
+      true,
+    );
+  } finally {
+    if (prevEnvUser === undefined) delete process.env.TLX_USER;
+    else process.env.TLX_USER = prevEnvUser;
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("useTask binds Handoff session without overwriting startedAt and clears lastInjectedStatusSig", () => {
   const repo = makeTempRepo(false);
   try {
     const created = createTask(repo, "handoff-demo", "Handoff Demo", "sess-A");
-    // Simulate turn 1 plan creation in sess-A
     const sessBefore = readSessionState(repo, "sess-A");
-    sessBefore.turnSeq = 1;
-    sessBefore.planWrittenTurn = 1;
-    // Re-running useTask on the SAME task in sess-A must NOT clear planWrittenTurn (no same-turn bypass!)
+    sessBefore.lastInjectedStatusSig = "stale-sig";
     fs.writeFileSync(
       path.join(repo, ".trellis/.runtime/sessions/sess-A.json"),
       JSON.stringify(sessBefore, null, 2),
       "utf8",
     );
     useTask(repo, "handoff-demo", "sess-A");
-    assert.equal(readSessionState(repo, "sess-A").planWrittenTurn, 1);
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, null);
 
     fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
     const started = startTask(repo, "handoff-demo", { sessionId: "sess-A" });
@@ -96,7 +194,8 @@ test("useTask binds Handoff session without overwriting startedAt and preserves 
 
     const sessB = readSessionState(repo, "sess-B");
     assert.equal(sessB.slug, "handoff-demo");
-    assert.equal(sessB.planWrittenTurn, null);
+    assert.equal(sessB.taskDir, bound.relDir);
+    assert.equal(sessB.lastInjectedStatusSig, null);
     assert.equal(resolveActiveTask(repo, undefined, "sess-B")?.record.slug, "handoff-demo");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
@@ -156,6 +255,245 @@ test("placeholder gate only blocks standalone non-fenced marker lines, ignoring 
     );
     const started = startTask(repo, "placeholder-check", { sessionId: "sess-p" });
     assert.equal(started.record.status, "building");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("flags parsing handles minimal/all/clear/-a, createTask rejects legacy unowned slug duplicates, and hints respect minimal repos", () => {
+  // 1. Boolean flags do not swallow trailing flags/positionals; `-a` works for `task list -a`
+  const minimalForced = parseFlags(["--minimal", "-f"]);
+  assert.equal(minimalForced.flags.minimal, true);
+  assert.equal(minimalForced.flags.f, true);
+  assert.deepEqual(minimalForced.positional, []);
+
+  const clearPos = parseFlags(["--clear", "extra-pos"]);
+  assert.equal(clearPos.flags.clear, true);
+  assert.deepEqual(clearPos.positional, ["extra-pos"]);
+
+  const shortAll = parseFlags(["-a"]);
+  assert.equal(shortAll.flags.a, true);
+  assert.deepEqual(shortAll.positional, []);
+
+  const afterDoubleDash = parseFlags(["--force", "--", "--not-a-flag", "slug"]);
+  assert.equal(afterDoubleDash.flags.force, true);
+  assert.deepEqual(afterDoubleDash.positional, ["--not-a-flag", "slug"]);
+
+  const repo = makeTempRepo(true);
+  const minimalRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-minimal-hint-"));
+  try {
+    // 2. End-to-end `task list -a` via CLI lists tasks from other users
+    createTask(repo, "other-user-task", "Other User Task", "sess-other", "teammate-z");
+    const listAllOut = execFileSync(process.execPath, [".trellis/bin/cli.js", "task", "list", "-a"], {
+      cwd: repo,
+      encoding: "utf8",
+    });
+    assert.match(listAllOut, /@teammate-z\s+other-user-task/);
+
+    // 3. createTask blocks creating a duplicate slug when a legacy unowned flat task of the same slug is active
+    const legacyDir = path.join(repo, ".trellis/tasks/2026-01-01-legacy-dup");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, "task.json"),
+      JSON.stringify({
+        slug: "legacy-dup",
+        dirName: "2026-01-01-legacy-dup",
+        title: "Legacy Dup",
+        status: "building",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () => createTask(repo, "legacy-dup", "Duplicate", "sess-dup", "alice"),
+      /legacy unowned task/,
+    );
+
+    // 4. useTask error hint uses `tlx` in `--minimal` repos and `node .trellis/bin/cli.js` in standalone repos
+    initProject(minimalRepo, { minimal: true });
+    assert.throws(() => useTask(minimalRepo, "missing-task"), /`tlx task list --all`/);
+    assert.throws(() => useTask(repo, "missing-task"), /`node \.trellis\/bin\/cli\.js task list --all`/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(minimalRepo, { recursive: true, force: true });
+  }
+});
+
+test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sections, and allows explicit --large bypass", () => {
+  // 1. Excluded sections/lines (不动区, 留待后续切片, mermaid, .trellis/spec/) must NOT trigger false positives
+  const focusedPlan = [
+    "# Plan: Focused Slice",
+    "",
+    "## 本片目标与改动",
+    "- Modify `src/core/task.ts` (short ref: `core/task.ts`), `src/cli.ts`, `http/server.ts`, and `test/task.test.ts`.",
+    "- Reference `.trellis/spec/backend-standards.md` and `../../../../.trellis/spec/guide.md`.",
+    "- **留待后续切片**：`a1.ts`, `a2.ts`, `a3.ts`, `a4.ts`, `a5.ts`, `a6.ts`, `a7.ts`, `a8.ts`, `a9.ts`, `a10.ts`, `a11.ts`, `a12.ts`, `a13.ts`",
+    "",
+    "```mermaid title=flow",
+    "flowchart LR",
+    "  A[\"f1.java f2.java f3.java f4.java f5.java f6.java f7.java f8.java f9.java f10.java f11.java f12.java f13.java\"] --> B",
+    "```",
+    "",
+    "## 不动区与风险",
+    "### 风险项",
+    "- Do not touch `u1.ts`, `u2.ts`.",
+    "### 兼容说明",
+    "- Still untouched: `u3.ts`, `u4.ts`, `u5.ts`, `u6.ts`, `u7.ts`, `u8.ts`, `u9.ts`, `u10.ts`, `u11.ts`, `u12.ts`, `u13.ts`.",
+    "",
+    "## 验证方式",
+    "- Run `pnpm test` (`node .trellis/bin/cli.js diff-tests`).",
+    "",
+  ].join("\n");
+  const focusedScope = analyzePlanScope(focusedPlan);
+  assert.equal(focusedScope.exceedsLimit, false);
+  assert.deepEqual(focusedScope.filePaths, ["http/server.ts", "src/cli.ts", "src/core/task.ts", "test/task.test.ts"]);
+  assert.equal(focusedScope.treeEntryCount, 0);
+
+  // 2. Exceeding file threshold blocks startTask; exceeding tree-entry threshold also blocks
+  const manyFilesPlan = [
+    "# Plan: Too Many Files",
+    "",
+    "## 目标与改动",
+    ...Array.from({ length: MAX_SLICE_FILES + 1 }, (_, i) => `- Edit \`src/mod${i + 1}.ts\``),
+    "",
+  ].join("\n");
+  const manyFilesScope = analyzePlanScope(manyFilesPlan);
+  assert.equal(manyFilesScope.exceedsLimit, true);
+  assert.equal(manyFilesScope.filePaths.length, MAX_SLICE_FILES + 1);
+
+  const manyTreePlan = [
+    "# Plan: Giant Scaffold Tree",
+    "",
+    "## 目标与改动",
+    "```text",
+    "backend/",
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 2 }, (_, i) => `├── module-${i + 1}/`),
+    "```",
+    "",
+  ].join("\n");
+  const manyTreeScope = analyzePlanScope(manyTreePlan);
+  assert.equal(manyTreeScope.exceedsLimit, true);
+  assert.equal(manyTreeScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES + 2);
+
+  // 3. startTask enforces gate, keeps task in planning when blocked, and accepts --large via API & CLI
+  const repo = makeTempRepo(false);
+  try {
+    const t1 = createTask(repo, "mega-files", "Mega Files", "sess-mega");
+    fs.writeFileSync(path.join(t1.absDir, "plan.md"), manyFilesPlan, "utf8");
+
+    assert.throws(
+      () => startTask(repo, "mega-files", { sessionId: "sess-mega" }),
+      /Slice scope gate blocked "mega-files".*--large/,
+    );
+    assert.equal(resolveActiveTask(repo, "mega-files")?.record.status, "planning");
+
+    const startedLarge = startTask(repo, "mega-files", { sessionId: "sess-mega", large: true });
+    assert.equal(startedLarge.record.status, "building");
+
+    const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
+    fs.writeFileSync(path.join(t2.absDir, "plan.md"), manyTreePlan, "utf8");
+
+    const cliOut = execFileSync(
+      process.execPath,
+      [".trellis/bin/cli.js", "task", "start", "mega-tree", "--large", "--session", "sess-mega-cli"],
+      { cwd: repo, encoding: "utf8" },
+    );
+    assert.match(cliOut, /Started task: .*mega-tree \(status: building\)/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("analyzePlanScope skips multi-line 决策与理由 bullets/sections while preserving sibling key-file bullets", () => {
+  const planWithDecisions = [
+    "# Plan: Decision Scope Isolation",
+    "",
+    "## 本片目标与改动",
+    "- Modify `src/core/task.ts`.",
+    "- **留待后续切片**：无",
+    "```text",
+    "├── active-dir-1/",
+    "└── active-dir-2/",
+    "```",
+    "",
+    "## 决策",
+    ...Array.from({ length: MAX_SLICE_FILES + 2 }, (_, i) => `- Rejected alternative \`legacy/opt${i + 1}.java\``),
+    "",
+    "## 关键文件与接力",
+    "- **关键文件**：`src/templates/content.ts`",
+    "- **决策与理由**：",
+    ...Array.from({ length: MAX_SLICE_FILES + 2 }, (_, i) => `  - 弃选 \`rejected/alt${i + 1}.ts\`（待 Boot4Starter.java 发布后重评）`),
+    "",
+    "  ```text",
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 3 }, (_, i) => `  ├── skipped-tree-${i + 1}/`),
+    "  ```",
+    "- **已确认决策**：不触碰 `old/a.ts`, `old/b.ts`",
+    "- **下一步**：补齐 `test/task.test.ts`",
+    "",
+  ].join("\n");
+
+  const scope = analyzePlanScope(planWithDecisions);
+  assert.equal(scope.exceedsLimit, false);
+  assert.equal(scope.treeEntryCount, 2);
+  assert.deepEqual(scope.filePaths, ["src/core/task.ts", "src/templates/content.ts", "test/task.test.ts"]);
+});
+
+test("archiveTask backfills readable title from plan.md # Plan heading when --title was omitted, handling non-regular headings safely", () => {
+  const repo = makeTempRepo(false);
+  try {
+    // 1. Standard `# Plan: <slug> (<Title with nested parens>)` unwraps outer parens cleanly
+    const t1 = createTask(repo, "m0-2-auth-context", undefined, "sess-t1");
+    assert.equal(t1.record.title, "m0-2-auth-context");
+    fs.writeFileSync(
+      path.join(t1.absDir, "plan.md"),
+      [
+        "```markdown",
+        "# Fake fenced heading",
+        "```",
+        "# Plan: m0-2-auth-context (M0.2 — 极简 JWT (HS256) | 即时吊销)",
+        "",
+        "Body.",
+      ].join("\n"),
+      "utf8",
+    );
+    const a1 = archiveTask(repo, "m0-2-auth-context", "sess-t1");
+    assert.equal(a1.record.title, "M0.2 — 极简 JWT (HS256) | 即时吊销");
+    const archivedJson1 = JSON.parse(fs.readFileSync(path.join(repo, a1.archivedRelDir, "task.json"), "utf8")) as {
+      title: string;
+    };
+    assert.equal(archivedJson1.title, "M0.2 — 极简 JWT (HS256) | 即时吊销");
+
+    // 2. Non-wrapping dual parens `(M0.2) — 极简 JWT (HS256)` must NOT strip mismatched outer parens
+    const pDual = path.join(repo, "dual-parens-plan.md");
+    fs.writeFileSync(pDual, "# Plan: m0-2-auth-context (M0.2) — 极简 JWT (HS256)\n", "utf8");
+    assert.equal(
+      extractPlanHeadingTitle(pDual, "m0-2-auth-context"),
+      "m0-2-auth-context (M0.2) — 极简 JWT (HS256)",
+    );
+
+    // 3. Separator prefix `# Plan: <slug> — <Title>` unwraps; bare `# Plan: <slug>` or `# Plan` returns null
+    const pSep = path.join(repo, "sep-plan.md");
+    fs.writeFileSync(pSep, "# Plan: `fix-login` — 修复登录态续期\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pSep, "fix-login"), "修复登录态续期");
+
+    const pSame = path.join(repo, "same-plan.md");
+    fs.writeFileSync(pSame, "# Plan: fix-login\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pSame, "fix-login"), null);
+
+    // 3b. Hyphenated prefix collision: `slug = "pre-tool"` must NOT slice `# Plan: pre-tool-use hook 优化` into `use hook 优化`
+    const pPrefix = path.join(repo, "prefix-plan.md");
+    fs.writeFileSync(pPrefix, "# Plan: pre-tool-use hook 优化\n", "utf8");
+    assert.equal(extractPlanHeadingTitle(pPrefix, "pre-tool"), "pre-tool-use hook 优化");
+
+    // 4. Explicit `--title` passed at createTask is never overwritten by plan.md H1
+    const tExplicit = createTask(repo, "explicit-slug", "Explicit CLI Title", "sess-t2");
+    fs.writeFileSync(path.join(tExplicit.absDir, "plan.md"), "# Plan: Plan Heading Title\n", "utf8");
+    const aExplicit = archiveTask(repo, "explicit-slug", "sess-t2");
+    assert.equal(aExplicit.record.title, "Explicit CLI Title");
+
+    const idx = fs.readFileSync(path.join(repo, a1.indexRelPath), "utf8");
+    assert.match(idx, /\| m0-2-auth-context \| M0\.2 — 极简 JWT \(HS256\) \\\| 即时吊销 \|/);
+    assert.match(idx, /\| explicit-slug \| Explicit CLI Title \|/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

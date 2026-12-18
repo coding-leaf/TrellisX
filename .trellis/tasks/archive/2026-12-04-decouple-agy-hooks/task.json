@@ -1,0 +1,10 @@
+{
+  "slug": "decouple-agy-hooks",
+  "dirName": "2026-12-04-decouple-agy-hooks",
+  "title": "Decouple AGY hooks, extract core session state machine, and unify WriteGuard",
+  "status": "archived",
+  "createdAt": "2026-12-04T01:03:38.191Z",
+  "baseCommit": "98534f8415709015f3cf0169136f8847e96b87fff6c9b8a0392f81f5a216d785",
+  "startedAt": "2026-12-04T01:06:30.437Z",
+  "archivedAt": "2026-12-04T01:36:20.927Z"
+}

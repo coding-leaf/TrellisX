@@ -32,8 +32,18 @@ export function isGitRepo(cwd: string): boolean {
   return runGit(cwd, ["rev-parse", "--is-inside-work-tree"]).ok;
 }
 
+export function getGitRepoRoot(cwd: string): string | null {
+  const res = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  return res.ok && res.stdout.trim() ? path.resolve(res.stdout.trim()) : null;
+}
+
 export function getHeadCommit(cwd: string): string | null {
   const res = runGit(cwd, ["rev-parse", "--verify", "HEAD"]);
+  return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
+}
+
+export function getMergeBase(cwd: string, refA: string, refB: string = "HEAD"): string | null {
+  const res = runGit(cwd, ["merge-base", refA, refB]);
   return res.ok && res.stdout.trim() ? res.stdout.trim() : null;
 }
 

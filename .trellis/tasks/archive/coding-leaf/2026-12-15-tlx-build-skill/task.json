@@ -1,0 +1,11 @@
+{
+  "slug": "tlx-build-skill",
+  "dirName": "2026-12-15-tlx-build-skill",
+  "title": "新增精炼 tlx-build Skill 与编码前触发闭环",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-15T15:13:06.897Z",
+  "baseCommit": "9445b74b8727842a1c03f3d83d78b1180d31d8464e62c70daaeb182879b2ee98",
+  "startedAt": "2026-12-15T15:15:48.643Z",
+  "archivedAt": "2026-12-15T15:20:48.230Z"
+}

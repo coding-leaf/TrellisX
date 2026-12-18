@@ -1,7 +1,9 @@
 # TrellisX (`tlx`)
 
-- Verify changes with `pnpm run check` (runs typecheck, tests, build, and spec check).
-- Local `tlx` points to `dist/cli.js`; `pnpm test` only builds `dist-test/`, so run `pnpm run build` (or `pnpm run check`) after editing `src/`.
-- Keep changes minimal and scoped; do not refactor unrelated files or run `git push`.
-- 有真实业务歧义先用大白话问清，意图清晰直接改并跑验证。
-- 改完开头用 3 行大白话说清改了什么行为、怎么实测的，无真实隐患直接写无。
+- 验证：`pnpm run check`；改 `src/` 后构建并 `node dist/cli.js init --bin-only` 同步 `.trellis/bin/`。
+- 红线：零运行时依赖（Node >= 20 内置）；`AGENTS.md <= 600B`；最小改动不顺手重构，不 `git push`。
+- 协作：真歧义先大白话问清；改完开头用 3 行大白话说清改了什么、怎么实测，无隐患写无。
+- 路由：
+  - 轻改：直改 → 实测 → 汇报。
+  - 复杂：`tlx-plan` → `task create/start`(`tlx-build`) → 只读 `tlx-verify` → `task archive`。
+  - 复发/纠偏：`tlx-distill`。
