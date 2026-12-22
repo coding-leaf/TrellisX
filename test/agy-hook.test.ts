@@ -228,6 +228,7 @@ test("Stop: O(1) fast-path, triggers on touched or building, dedups fingerprints
     assert.equal(delStop.decision, "continue");
     assert.match(delStop.reason || "", /auth\.test\.ts \[DELETED\]/);
     assert.match(delStop.reason || "", /diff-tests/);
+    assert.match(delStop.reason || "", /equivalent contract-evolution migration with full assertion coverage/);
     recordCliReviewedTestDiff(repo, "   ", []);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

@@ -153,10 +153,12 @@ test("diff-tests --base resolves merge-base vs working tree, runs without .trell
 
     const nonStrictDirty = runCli(["diff-tests", "--base", "main"]);
     assert.equal(nonStrictDirty.status, 0);
+    assert.match(nonStrictDirty.stdout, /equivalent contract-evolution migration with full assertion coverage/);
 
     const strictDirty = runCli(["diff-tests", "--base", "main", "--strict"]);
     assert.equal(strictDirty.status, 1);
     assert.match(strictDirty.stderr, /Strict check failed/);
+    assert.match(strictDirty.stderr, /equivalent contract-evolution migration with full assertion coverage/);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

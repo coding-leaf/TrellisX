@@ -197,6 +197,7 @@ function main() {
                     console.log(`      - ${line}`);
                 }
             }
+            console.log("  Review: verify each change is an equivalent contract-evolution migration with full assertion coverage.");
         }
         if (res.addedTestFiles.length > 0) {
             console.log(`  Added new test files: ${res.addedTestFiles.join(", ")}`);
@@ -210,7 +211,7 @@ function main() {
             }
         }
         if (strict && riskyTests.length > 0) {
-            console.error(`Strict check failed: ${riskyTests.length} existing test file(s) had assertions modified/removed or were deleted.`);
+            console.error(`Strict check failed: ${riskyTests.length} existing test file(s) modified/removed assertions or were deleted. Verify each change is an equivalent contract-evolution migration with full assertion coverage (use --strict for test-freeze gates).`);
             process.exitCode = 1;
         }
         return;

@@ -346,8 +346,33 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
   ].join("\n");
   const focusedScope = analyzePlanScope(focusedPlan);
   assert.equal(focusedScope.exceedsLimit, false);
-  assert.deepEqual(focusedScope.filePaths, ["http/server.ts", "src/cli.ts", "src/core/task.ts", "test/task.test.ts"]);
+  assert.deepEqual(focusedScope.filePaths, ["http/server.ts", "src/cli.ts", "src/core/task.ts"]);
   assert.equal(focusedScope.treeEntryCount, 0);
+
+  // 1b. Test files and test/tests tree entries are exempted from slice scope quotas via isTestFilePath()
+  const corePlusTestsPlan = [
+    "# Plan: Core Slice With Migrated Tests",
+    "",
+    "## 目标与改动",
+    ...Array.from({ length: MAX_SLICE_FILES }, (_, i) => `- Edit \`src/mod${i + 1}.ts\``),
+    "- Migrate `test/mod1.test.ts`, `src/mod2.spec.ts`, `tests/test_mod3.py`, `src/test/Mod4Test.java`, `pkg/mod5_test.go`",
+    "```text",
+    "repo/",
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES - 1 }, (_, i) => `├── mod-${i + 1}/`),
+    "├── test/",
+    "│   ├── mod1.test.ts",
+    "│   └── fixtures.ts",
+    "├── tests/",
+    "│   └── test_mod3.py",
+    "├── Mod4Test.java",
+    "└── mod-last/",
+    "```",
+    "",
+  ].join("\n");
+  const corePlusTestsScope = analyzePlanScope(corePlusTestsPlan);
+  assert.equal(corePlusTestsScope.exceedsLimit, false);
+  assert.equal(corePlusTestsScope.filePaths.length, MAX_SLICE_FILES);
+  assert.equal(corePlusTestsScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES);
 
   // 2. Exceeding file threshold blocks startTask; exceeding tree-entry threshold also blocks
   const manyFilesPlan = [
@@ -435,7 +460,7 @@ test("analyzePlanScope skips multi-line 决策与理由 bullets/sections while p
   const scope = analyzePlanScope(planWithDecisions);
   assert.equal(scope.exceedsLimit, false);
   assert.equal(scope.treeEntryCount, 2);
-  assert.deepEqual(scope.filePaths, ["src/core/task.ts", "src/templates/content.ts", "test/task.test.ts"]);
+  assert.deepEqual(scope.filePaths, ["src/core/task.ts", "src/templates/content.ts"]);
 });
 
 test("archiveTask backfills readable title from plan.md # Plan heading when --title was omitted, handling non-regular headings safely", () => {

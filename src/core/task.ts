@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isTestFilePath } from "./diff-tests.js";
 import { getHeadCommit, isGitRepo } from "./git.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 import {
@@ -292,7 +293,8 @@ const SKIP_DEFERRED_LINE_RE =
 const PLAN_FILE_PATH_RE =
   /(?:^|[\s`("['├└│─、，,])([A-Za-z0-9_.\-\/]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|sql|xml|yml|yaml|json|md|html|css|scss|vue|svelte|sh|ps1|http|example|properties|toml|gradle))\b/g;
 const META_PLAN_FILE_RE = /(?:^|\/)(?:plan|delivery)\.md$|(?:^|\/)task\.json$|(?:^|\/)cli\.js$|(?:^|\/)\.trellis\/spec\//i;
-const TREE_ENTRY_RE = /[├└]──\s+\S+/;
+const TREE_ENTRY_RE = /[├└]──\s+([^\s#（(]+)/;
+const TEST_TREE_DIR_RE = /^(?:.*\/)?(?:tests?|__tests__)\/?$/i;
 
 function countLeadingIndent(line: string): number {
   let cols = 0;
@@ -314,6 +316,7 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
   let fenceLang = "";
   let skipHeadingLevel: number | null = null;
   let skipItemIndent: number | null = null;
+  let skipTreePrefixLen: number | null = null;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -327,12 +330,14 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
         fenceChar = marker[0];
         fenceLen = marker.length;
         fenceLang = (fenceMatch[2].trim().split(/\s+/)[0] ?? "").toLowerCase();
+        skipTreePrefixLen = null;
         continue;
       }
       if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
         fenceChar = null;
         fenceLen = 0;
         fenceLang = "";
+        skipTreePrefixLen = null;
         continue;
       }
     }
@@ -341,10 +346,12 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
       if (/^#\s+/.test(line)) {
         skipHeadingLevel = null;
         skipItemIndent = null;
+        skipTreePrefixLen = null;
       }
       const headingMatch = line.match(/^(#{2,4})\s+(.+)$/);
       if (headingMatch) {
         skipItemIndent = null;
+        skipTreePrefixLen = null;
         const level = headingMatch[1].length;
         if (skipHeadingLevel !== null && level <= skipHeadingLevel) {
           skipHeadingLevel = null;
@@ -358,6 +365,7 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
         continue;
       }
       if (trimmed === "") {
+        skipTreePrefixLen = null;
         continue;
       }
       const indent = countLeadingIndent(line);
@@ -369,19 +377,37 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
       }
       if (SKIP_DEFERRED_LINE_RE.test(line)) {
         skipItemIndent = indent;
+        skipTreePrefixLen = null;
         continue;
       }
     } else if (skipHeadingLevel !== null || skipItemIndent !== null || fenceLang === "mermaid") {
+      skipTreePrefixLen = null;
       continue;
     }
 
-    if (TREE_ENTRY_RE.test(line)) {
+    const treeMatch = TREE_ENTRY_RE.exec(line);
+    if (treeMatch) {
+      const markerCol = treeMatch.index;
+      if (skipTreePrefixLen !== null && markerCol > skipTreePrefixLen) {
+        continue;
+      }
+      skipTreePrefixLen = null;
+      const rawEntry = treeMatch[1].replace(/^[`'"(]+|[`'",;：:)]+$/g, "").replace(/^(?:\.\.?\/)+/, "");
+      const isTestDir = TEST_TREE_DIR_RE.test(rawEntry);
+      if (isTestDir || isTestFilePath(rawEntry)) {
+        if (isTestDir) {
+          skipTreePrefixLen = markerCol;
+        }
+        continue;
+      }
       treeEntryCount += 1;
+    } else {
+      skipTreePrefixLen = null;
     }
 
     for (const m of line.matchAll(PLAN_FILE_PATH_RE)) {
       const candidate = m[1].replace(/^(?:\.\.?\/)+/, "");
-      if (!candidate || META_PLAN_FILE_RE.test(candidate)) {
+      if (!candidate || META_PLAN_FILE_RE.test(candidate) || isTestFilePath(candidate)) {
         continue;
       }
       rawPaths.add(candidate);
@@ -402,7 +428,7 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
 
   const reasons: string[] = [];
   if (filePaths.length > MAX_SLICE_FILES) {
-    reasons.push(`references ${filePaths.length} distinct file paths (soft limit: ${MAX_SLICE_FILES})`);
+    reasons.push(`references ${filePaths.length} distinct core file paths (excluding tests; soft limit: ${MAX_SLICE_FILES})`);
   }
   if (treeEntryCount > MAX_SLICE_TREE_ENTRIES) {
     reasons.push(`contains ${treeEntryCount} directory-tree entries (soft limit: ${MAX_SLICE_TREE_ENTRIES})`);

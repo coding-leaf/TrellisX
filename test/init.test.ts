@@ -33,7 +33,8 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.match(agentsMd, /tlx-build/);
     assert.match(agentsMd, /tlx-verify/);
     assert.match(agentsMd, /tlx-distill/);
-    assert.match(agentsMd, /KISS\/非必要不抽象/);
+    assert.match(agentsMd, /统一收口复用/);
+    assert.match(agentsMd, /独立子模块\/子组件挂接/);
 
     const gitignore = fs.readFileSync(path.join(repo, ".trellis/.gitignore"), "utf8");
     assert.match(gitignore, /^\.runtime\/$/m);
@@ -138,10 +139,13 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.ok(forced.created.includes(".agents/skills/tlx-plan/SKILL.md"));
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
-    assert.match(refreshedPlanSkill, /严禁在拆片前深读后续切片的源码/);
+    assert.match(refreshedPlanSkill, /本次仅围绕第一片查证源码并建 task/);
     assert.match(refreshedPlanSkill, /优先派只读调研子代理查证/);
+    assert.match(refreshedPlanSkill, /源码可查证的事实直接读码确认/);
+    assert.match(refreshedPlanSkill, /优先规划收口复用/);
+    assert.match(refreshedPlanSkill, /同步迁移的调用方与既有测试文件/);
     assert.match(refreshedPlanSkill, /决策与理由/);
-    assert.match(refreshedPlanSkill, /不顺手连撸后续切片/);
+    assert.match(refreshedPlanSkill, /本片完结即止步交验收/);
     assert.match(refreshedPlanSkill, /互不重叠的文件组与共享契约/);
     assert.match(refreshedPlanSkill, /用户确认后再执行/);
     assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
@@ -149,14 +153,18 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const refreshedBuildSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-build/SKILL.md"), "utf8");
     assert.match(refreshedBuildSkill, /执行 task start 后的切片编码实现时使用/);
     assert.match(refreshedBuildSkill, /Red.*Green/s);
+    assert.match(refreshedBuildSkill, /单一真相实现/);
+    assert.match(refreshedBuildSkill, /Fail-Closed 或 Fail-Open/);
     assert.match(refreshedBuildSkill, /独立手算字面量或固定 Fixture/);
     assert.match(refreshedBuildSkill, /互不重叠的文件组与共享契约/);
     const refreshedVerifySkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-verify/SKILL.md"), "utf8");
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js diff-tests/);
     assert.match(refreshedVerifySkill, /node \.trellis\/bin\/cli\.js spec check/);
     assert.match(refreshedVerifySkill, /中途转向的取舍已回写 `plan\.md`/);
-    assert.match(refreshedVerifySkill, /外审视角挑脆弱点/);
-    assert.match(refreshedVerifySkill, /过度 Mock 内部依赖或用实现自证期望/);
+    assert.match(refreshedVerifySkill, /随契约演进的等价迁移/);
+    assert.match(refreshedVerifySkill, /单一真相与模块内聚/);
+    assert.match(refreshedVerifySkill, /故障语义与状态闭环/);
+    assert.match(refreshedVerifySkill, /跨层契约对齐/);
     assert.match(refreshedVerifySkill, /tlx-distill/);
     const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
     assert.match(refreshedDistillSkill, /watch: \[\]/);

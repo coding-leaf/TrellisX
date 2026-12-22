@@ -53,7 +53,7 @@ node .trellis/bin/cli.js user
 node .trellis/bin/cli.js task create fix-auth --title "修复鉴权超时"
 node .trellis/bin/cli.js task list
 node .trellis/bin/cli.js spec check --strict
-node .trellis/bin/cli.js diff-tests --base origin/main --strict
+node .trellis/bin/cli.js diff-tests --base origin/main
 ```
 
 ### 2. 初始化档位与无痛升级
@@ -90,14 +90,15 @@ node .trellis/bin/cli.js diff-tests --base origin/main --strict
 | `tlx spec match [paths...] [--base <ref>]` | 可选路径绑定 Spec 召回（按 `covers:` 匹配；无 Spec 时 O(1) 零开销早退） |
 | `tlx spec check [--base <ref>] [--strict]` | 可选 watched Spec 过期检查；`--strict` 用于 CI 确定性拦截（无 Spec 时 O(1) 通过） |
 | `tlx spec ack <spec-path> [spec-path...]` | 写入归一化内容哈希到 `.trellis/spec/.ack.json`（提交前即可执行） |
-| `tlx diff-tests [--base <ref>] [--strict]` | 基于 `merge-base` 对比工作区，拦截已有测试断言削弱或整文件删除 |
+| `tlx diff-tests [--base <ref>] [--strict]` | 基于 `merge-base` 对比工作区，输出既有测试改动审计报告，核对契约演进等价迁移与断言覆盖强度（`--strict` 适用于测试冻结期硬拦截） |
 | `tlx hook <pre-invocation\|pre-tool-use\|stop>` | 可选极薄 Antigravity Hook 入口（仅 `tlx init --hooks` 后由 `.agents/hooks.json` 自动调用） |
 
 ### CI 接入示例（GitHub Actions，无需全局安装）
 
 ```yaml
-- name: Check specs and test assertions
+- name: Check specs and audit test diffs
   run: |
     node .trellis/bin/cli.js spec check --strict
-    node .trellis/bin/cli.js diff-tests --base origin/${{ github.base_ref || 'main' }} --strict
+    # 默认输出既有测试改动审计报告（测试冻结期可追加 --strict 启用硬拦截）
+    node .trellis/bin/cli.js diff-tests --base origin/${{ github.base_ref || 'main' }}
 ```

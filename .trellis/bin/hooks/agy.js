@@ -198,7 +198,7 @@ export function handleStop(repoRoot, data) {
     }
     if (riskyTests.length > 0) {
         const testList = riskyTests.map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`).join(", ");
-        parts.push(`Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to confirm no existing assertions were weakened or deleted without justification.`);
+        parts.push(`Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to verify each change is an equivalent contract-evolution migration with full assertion coverage.`);
     }
     return { decision: "continue", reason: `[tlx stop gate] ${parts.join(" ")}` };
 }
