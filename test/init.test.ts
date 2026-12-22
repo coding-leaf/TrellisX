@@ -54,7 +54,7 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.equal(fs.existsSync(path.join(repo, ".trellis/spec")), false);
     assert.equal(fs.existsSync(path.join(repo, ".agent")), false);
     assert.equal(fs.existsSync(path.join(repo, ".trellis/tasks")), true);
-    for (const name of ["tlx-plan", "tlx-build", "tlx-verify", "tlx-distill"]) {
+    for (const name of ["tlx-plan", "tlx-build", "tlx-verify", "tlx-distill", "tlx-ui"]) {
       assert.equal(fs.existsSync(path.join(repo, `.agents/skills/${name}/SKILL.md`)), true);
     }
 
@@ -138,6 +138,8 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.ok(forced.created.includes(".agents/skills/tlx-plan/SKILL.md"));
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
+    assert.match(refreshedPlanSkill, /严禁在拆片前深读后续切片的源码/);
+    assert.match(refreshedPlanSkill, /优先派只读调研子代理查证/);
     assert.match(refreshedPlanSkill, /决策与理由/);
     assert.match(refreshedPlanSkill, /不顺手连撸后续切片/);
     assert.match(refreshedPlanSkill, /互不重叠的文件组与共享契约/);
@@ -159,6 +161,11 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
     assert.match(refreshedDistillSkill, /watch: \[\]/);
     assert.match(refreshedDistillSkill, /弃选原因与重评前提/);
+    assert.ok(forced.created.includes(".agents/skills/tlx-ui/SKILL.md"));
+    const refreshedUiSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-ui/SKILL.md"), "utf8");
+    assert.match(refreshedUiSkill, /编写或修改前端页面、UI 组件与界面文案时使用/);
+    assert.match(refreshedUiSkill, /以标准控件与就地入口引出功能/);
+    assert.match(refreshedUiSkill, /能改用标准控件或就地入口表达/);
     assert.equal(fs.readFileSync(path.join(repo, ".agents/skills/manual-custom/SKILL.md"), "utf8"), "# Manual\n");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

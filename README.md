@@ -8,7 +8,7 @@
 
 TrellisX 刻意**收束边界**，把重心放在能随前沿模型一起增值的确定性底座，而不做与模型对抗的猫鼠游戏：
 
-- **默认跨宿主、零 Hook 侵入**：用 `AGENTS.md`（含 3 行工作流硬路由，不维护独立 `workflow.md`）+ `.agents/skills/`（`tlx-plan` / `tlx-build` / `tlx-verify` / `tlx-distill`）+ CLI 阶段下一步指引串联工作流，适配 Claude Code / Codex / Cursor / Antigravity / CI。
+- **默认跨宿主、零 Hook 侵入**：用 `AGENTS.md`（含 3 行工作流硬路由，不维护独立 `workflow.md`）+ `.agents/skills/`（`tlx-plan` / `tlx-build` / `tlx-verify` / `tlx-distill` / `tlx-ui`）+ CLI 阶段下一步指引串联工作流，适配 Claude Code / Codex / Cursor / Antigravity / CI。
   - **轻量改动**：直接修改 → 跑验收命令 → 简短汇报。
   - **复杂任务**：`tlx-plan` 对齐并 `task create` → 确认后 `task start` 按 `tlx-build` 编码 → 独立只读 `tlx-verify`（`diff-tests` / 可选 `spec check`）→ 提交后 `task archive`。
   - **重复踩坑 / 纠偏**：`tlx-distill` 沉淀（确定性测试/Linter 优先，不写冗余文档）。
