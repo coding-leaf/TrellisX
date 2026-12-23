@@ -113,14 +113,6 @@ export function initProject(repoRoot, options = {}) {
     for (const [skillName, skillBody] of Object.entries(CORE_SKILLS)) {
         writeIfMissingOrForce(repoRoot, `.agents/skills/${skillName}/SKILL.md`, skillBody, force, created, skipped);
     }
-    if (!hooks) {
-        return {
-            created,
-            skipped,
-            warnings,
-            hooksPath: null,
-        };
-    }
     // Default to plural `.agents/hooks.json`; for legacy repos that only have `.agent/hooks.json`,
     // merge in-place to avoid registering duplicate hooks.
     const pluralHooksRel = ".agents/hooks.json";
@@ -131,6 +123,38 @@ export function initProject(repoRoot, options = {}) {
     const hasLegacyHooks = fs.existsSync(legacyHooksAbs);
     const hooksRel = !hasPluralHooks && hasLegacyHooks ? legacyHooksRel : pluralHooksRel;
     const hooksAbs = hooksRel === legacyHooksRel ? legacyHooksAbs : pluralHooksAbs;
+    if (!hooks) {
+        if (!force || (!hasPluralHooks && !hasLegacyHooks)) {
+            return {
+                created,
+                skipped,
+                warnings,
+                hooksPath: null,
+            };
+        }
+        const existing = readJson(hooksAbs);
+        if (!existing || !Object.prototype.hasOwnProperty.call(existing, "trellisx")) {
+            return {
+                created,
+                skipped,
+                warnings,
+                hooksPath: null,
+            };
+        }
+        if (hasPluralHooks && hasLegacyHooks) {
+            warnings.push(`Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`);
+        }
+        const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON);
+        const merged = { ...existing, trellisx: tlxHookObj.trellisx };
+        fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
+        created.push(hooksRel);
+        return {
+            created,
+            skipped,
+            warnings,
+            hooksPath: hooksRel,
+        };
+    }
     if (hasPluralHooks && hasLegacyHooks) {
         warnings.push(`Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`);
     }

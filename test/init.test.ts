@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { initProject } from "../src/core/init.js";
-import { AGY_PRE_TOOL_USE_MATCHER } from "../src/templates/content.js";
+import { AGY_PRE_TOOL_USE_MATCHER, HOOK_CLI_CMD } from "../src/templates/content.js";
 
 test("default initProject creates cross-host self-contained kit without .agents/hooks.json", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-default-"));
@@ -140,10 +140,12 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
     assert.match(refreshedPlanSkill, /第一步默认直接派只读调研子代理探路/);
+    assert.match(refreshedPlanSkill, /开局先核查仓内未归档的活跃任务/);
     assert.match(refreshedPlanSkill, /本次仅针对第一片发起调研并建 task/);
     assert.match(refreshedPlanSkill, /源码可查证的事实通过调研确认/);
     assert.match(refreshedPlanSkill, /优先规划收口复用/);
     assert.match(refreshedPlanSkill, /同步迁移的调用方与既有测试文件/);
+    assert.match(refreshedPlanSkill, /停留在 `planning` 态等待用户审阅/);
     assert.match(refreshedPlanSkill, /决策与理由/);
     assert.match(refreshedPlanSkill, /本片完结即止步交验收/);
     assert.match(refreshedPlanSkill, /互不重叠的文件组与共享契约/);
@@ -200,18 +202,79 @@ test("initProject with hooks: true installs .agents/hooks.json with narrowed mat
         Stop: Array<{ command: string }>;
       };
     };
-    assert.equal(hooksJson.trellisx.PreInvocation[0]?.command, "node .trellis/bin/cli.js hook pre-invocation");
+    assert.equal(hooksJson.trellisx.PreInvocation[0]?.command, `${HOOK_CLI_CMD} hook pre-invocation`);
     assert.equal(hooksJson.trellisx.PreToolUse[0]?.matcher, AGY_PRE_TOOL_USE_MATCHER);
     const matcherRe = new RegExp(`^(?:${AGY_PRE_TOOL_USE_MATCHER})$`);
     assert.equal(matcherRe.test("edit_file"), true);
     assert.equal(matcherRe.test("run_command"), true);
     assert.equal(matcherRe.test("swarm"), true);
     assert.equal(matcherRe.test("default_api:swarm"), true);
+    assert.equal(matcherRe.test("manage_swarm"), true);
+    assert.equal(matcherRe.test("swarm_manage"), true);
+    assert.equal(matcherRe.test("swarm_wait"), false);
     assert.equal(matcherRe.test("mcp_swarm_docs"), false);
-    assert.equal(hooksJson.trellisx.PreToolUse[0]?.hooks[0]?.command, "node .trellis/bin/cli.js hook pre-tool-use");
-    assert.equal(hooksJson.trellisx.Stop[0]?.command, "node .trellis/bin/cli.js hook stop");
+    assert.equal(hooksJson.trellisx.PreToolUse[0]?.hooks[0]?.command, `${HOOK_CLI_CMD} hook pre-tool-use`);
+    assert.equal(hooksJson.trellisx.Stop[0]?.command, `${HOOK_CLI_CMD} hook stop`);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("initProject with force: true auto-refreshes existing trellisx hook node without creating hooks when absent", () => {
+  // 1. Existing `.agents/hooks.json` with stale `trellisx` node + custom user hook
+  const pluralRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-force-hooks-plural-"));
+  // 2. Existing legacy `.agent/hooks.json` with stale `trellisx` node
+  const legacyRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-force-hooks-legacy-"));
+  // 3. Existing `.agents/hooks.json` WITHOUT `trellisx` node (user-only hooks)
+  const customOnlyRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-force-hooks-custom-"));
+  try {
+    const staleHook = {
+      customHook: { Stop: [{ type: "command", command: "echo keep-me" }] },
+      trellisx: {
+        PreInvocation: [{ type: "command", command: "node .trellis/bin/cli.js hook pre-invocation", timeout: 10 }],
+        PreToolUse: [{ matcher: ".*(edit|write).*", hooks: [{ type: "command", command: "node .trellis/bin/cli.js hook pre-tool-use", timeout: 10 }] }],
+        Stop: [{ type: "command", command: "node .trellis/bin/cli.js hook stop", timeout: 10 }],
+      },
+    };
+
+    fs.mkdirSync(path.join(pluralRepo, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(pluralRepo, ".agents/hooks.json"), JSON.stringify(staleHook, null, 2) + "\n", "utf8");
+    const pluralRes = initProject(pluralRepo, { force: true });
+    assert.equal(pluralRes.hooksPath, ".agents/hooks.json");
+    assert.ok(pluralRes.created.includes(".agents/hooks.json"));
+    const pluralHooks = JSON.parse(fs.readFileSync(path.join(pluralRepo, ".agents/hooks.json"), "utf8")) as {
+      customHook?: unknown;
+      trellisx: { PreInvocation: Array<{ command: string }>; PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }>; Stop: Array<{ command: string }> };
+    };
+    assert.deepEqual(pluralHooks.customHook, staleHook.customHook);
+    assert.equal(pluralHooks.trellisx.PreInvocation[0]?.command, `${HOOK_CLI_CMD} hook pre-invocation`);
+    assert.equal(pluralHooks.trellisx.PreToolUse[0]?.matcher, AGY_PRE_TOOL_USE_MATCHER);
+    assert.equal(pluralHooks.trellisx.PreToolUse[0]?.hooks[0]?.command, `${HOOK_CLI_CMD} hook pre-tool-use`);
+    assert.equal(pluralHooks.trellisx.Stop[0]?.command, `${HOOK_CLI_CMD} hook stop`);
+
+    fs.mkdirSync(path.join(legacyRepo, ".agent"), { recursive: true });
+    fs.writeFileSync(path.join(legacyRepo, ".agent/hooks.json"), JSON.stringify(staleHook, null, 2) + "\n", "utf8");
+    const legacyRes = initProject(legacyRepo, { force: true });
+    assert.equal(legacyRes.hooksPath, ".agent/hooks.json");
+    assert.ok(legacyRes.created.includes(".agent/hooks.json"));
+    assert.equal(fs.existsSync(path.join(legacyRepo, ".agents/hooks.json")), false);
+    const legacyHooks = JSON.parse(fs.readFileSync(path.join(legacyRepo, ".agent/hooks.json"), "utf8")) as {
+      trellisx: { PreToolUse: Array<{ matcher: string; hooks: Array<{ command: string }> }> };
+    };
+    assert.equal(legacyHooks.trellisx.PreToolUse[0]?.matcher, AGY_PRE_TOOL_USE_MATCHER);
+    assert.equal(legacyHooks.trellisx.PreToolUse[0]?.hooks[0]?.command, `${HOOK_CLI_CMD} hook pre-tool-use`);
+
+    const customOnlyBody = JSON.stringify({ customOnly: { Stop: [{ type: "command", command: "echo hi" }] } }, null, 2) + "\n";
+    fs.mkdirSync(path.join(customOnlyRepo, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(customOnlyRepo, ".agents/hooks.json"), customOnlyBody, "utf8");
+    const customRes = initProject(customOnlyRepo, { force: true });
+    assert.equal(customRes.hooksPath, null);
+    assert.equal(customRes.created.includes(".agents/hooks.json"), false);
+    assert.equal(fs.readFileSync(path.join(customOnlyRepo, ".agents/hooks.json"), "utf8"), customOnlyBody);
+  } finally {
+    fs.rmSync(pluralRepo, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(legacyRepo, { recursive: true, force: true, maxRetries: 3 });
+    fs.rmSync(customOnlyRepo, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 

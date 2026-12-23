@@ -17,7 +17,7 @@ function classifyTool(rawToolName) {
     const name = String(rawToolName || "").trim().toLowerCase();
     if (!name)
         return "other";
-    if (name === "swarm" || /(?:^|[:/])swarm$/.test(name))
+    if (/(?:^|[:/_])swarm(?:_manage|_control)?$/.test(name))
         return "swarm";
     if (name.includes("edit") || name.includes("write") || name.includes("replace"))
         return "file-write";

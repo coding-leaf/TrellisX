@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -183,6 +183,8 @@ test("PreToolUse: swarm gate requires building task for non-readonly actions and
       ["swarm", { action: "init" }],
       ["swarm", {}],
       ["default_api:swarm", { action: "add", name: "worker-2" }],
+      ["manage_swarm", { action: "add", name: "worker-3" }],
+      ["swarm_manage", { action: "title", title: "Slice 1" }],
     ] as const) {
       const res = toolUse(repo, "sess-unbound", toolName, { ...args });
       assert.equal(res.decision, "deny");
@@ -200,6 +202,7 @@ test("PreToolUse: swarm gate requires building task for non-readonly actions and
       ["swarm", { action: "kill", name: "worker-1" }],
       ["default_api:swarm", { action: " MODELS " }],
       ["swarm", { action: "Kill", name: "worker-1" }],
+      ["swarm_wait", { since: 1 }],
       ["mcp_swarm_docs", { action: "add" }],
     ] as const) {
       assert.equal(toolUse(repo, "sess-unbound", toolName, { ...args }).decision, "allow");
@@ -349,5 +352,96 @@ test("Multi-workspace repo resolution, TLX_DISABLE_HOOKS bypass, and runAgyHook 
     else process.env.TLX_DISABLE_HOOKS = prevDisable;
     fs.rmSync(repoA, { recursive: true, force: true });
     fs.rmSync(repoB, { recursive: true, force: true });
+  }
+});
+
+test("hooks.json subprocess e2e: commands execute from .agents/ and .agent/ cwd with host payloads", () => {
+  for (const legacy of [false, true]) {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), `tlx-hook-cwd-${legacy ? "legacy" : "plural"}-`));
+    try {
+      if (legacy) {
+        fs.mkdirSync(path.join(repo, ".agent"), { recursive: true });
+        fs.writeFileSync(path.join(repo, ".agent/hooks.json"), "{}\n", "utf8");
+      }
+      const initRes = initProject(repo, { hooks: true });
+      const expectedHooksRel = legacy ? ".agent/hooks.json" : ".agents/hooks.json";
+      assert.equal(initRes.hooksPath, expectedHooksRel);
+
+      const hooksAbs = path.join(repo, expectedHooksRel);
+      const hookDir = path.dirname(hooksAbs);
+      const hooksCfg = JSON.parse(fs.readFileSync(hooksAbs, "utf8")) as {
+        trellisx: {
+          PreInvocation: Array<{ command: string }>;
+          PreToolUse: Array<{ command?: string; hooks: Array<{ command: string }> }>;
+          Stop: Array<{ command: string }>;
+        };
+      };
+
+      const preInvCmd = hooksCfg.trellisx.PreInvocation[0]!.command;
+      const preToolCmd = hooksCfg.trellisx.PreToolUse[0]!.hooks[0]!.command;
+      const stopCmd = hooksCfg.trellisx.Stop[0]!.command;
+      const sid = legacy ? "e2e-legacy-sess" : "e2e-plural-sess";
+      createTask(repo, "e2e-task", "E2E Task", sid);
+
+      const common = {
+        conversationId: sid,
+        workspacePaths: [repo],
+        cwd: repo,
+        lastUserInput: "review plan",
+        modelName: "auto",
+      };
+
+      const invRaw = execSync(preInvCmd, {
+        cwd: hookDir,
+        input: JSON.stringify({ ...common, hookEventName: "PreInvocation", invocationNum: 0, initialNumSteps: 1 }),
+        encoding: "utf8",
+      });
+      const invOut = JSON.parse(invRaw) as { injectSteps?: Array<{ systemMessage: { systemMessage: string } }> };
+      assert.match(invOut.injectSteps?.[0]?.systemMessage.systemMessage || "", /task=e2e-task/);
+      assert.equal(fs.existsSync(sessionFilePath(repo, sid)), true);
+
+      const denyRaw = execSync(preToolCmd, {
+        cwd: hookDir,
+        input: JSON.stringify({
+          ...common,
+          hookEventName: "PreToolUse",
+          stepIdx: 2,
+          toolCall: { id: "toolu_01", name: "swarm", args: { action: "add", name: "w1" } },
+        }),
+        encoding: "utf8",
+      });
+      const denyOut = JSON.parse(denyRaw) as { decision: string; reason?: string };
+      assert.equal(denyOut.decision, "deny");
+      assert.match(denyOut.reason || "", /\[tlx swarm gate\]/);
+      assert.match(denyOut.reason || "", /task start e2e-task/);
+
+      const allowRaw = execSync(preToolCmd, {
+        cwd: hookDir,
+        input: JSON.stringify({
+          ...common,
+          hookEventName: "PreToolUse",
+          stepIdx: 3,
+          toolCall: { id: "toolu_02", name: "swarm", args: { action: "models" } },
+        }),
+        encoding: "utf8",
+      });
+      assert.deepEqual(JSON.parse(allowRaw), { decision: "allow" });
+
+      const stopRaw = execSync(stopCmd, {
+        cwd: hookDir,
+        input: JSON.stringify({
+          ...common,
+          hookEventName: "Stop",
+          executionNum: 0,
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: true,
+          continuationActive: false,
+        }),
+        encoding: "utf8",
+      });
+      assert.deepEqual(JSON.parse(stopRaw), {});
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3 });
+    }
   }
 });

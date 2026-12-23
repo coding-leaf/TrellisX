@@ -15,14 +15,21 @@ import { resolveUser } from "../core/user.js";
 export interface AgyHookInput {
   conversationId?: string;
   workspacePaths?: string[];
+  transcriptPath?: string;
+  artifactDirectoryPath?: string;
+  modelName?: string;
+  hookEventName?: string;
   cwd?: string;
   lastUserInput?: string;
+  invocationNum?: number;
+  initialNumSteps?: number;
+  stepIdx?: number;
   executionNum?: number;
   terminationReason?: string;
   error?: string;
   fullyIdle?: boolean;
   continuationActive?: boolean;
-  toolCall?: { name?: string; args?: Record<string, unknown> };
+  toolCall?: { id?: string; name?: string; args?: Record<string, unknown> };
 }
 
 export interface PreInvocationOutput {
@@ -53,7 +60,7 @@ function normalizeRepoKey(root: string): string {
 function classifyTool(rawToolName: unknown): "file-write" | "command" | "swarm" | "other" {
   const name = String(rawToolName || "").trim().toLowerCase();
   if (!name) return "other";
-  if (name === "swarm" || /(?:^|[:/])swarm$/.test(name)) return "swarm";
+  if (/(?:^|[:/_])swarm(?:_manage|_control)?$/.test(name)) return "swarm";
   if (name.includes("edit") || name.includes("write") || name.includes("replace")) return "file-write";
   if (name.includes("command") || name.includes("bash")) return "command";
   return "other";

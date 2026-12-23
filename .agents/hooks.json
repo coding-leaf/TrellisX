@@ -3,17 +3,17 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node .trellis/bin/cli.js hook pre-invocation",
+        "command": "node ../.trellis/bin/cli.js hook pre-invocation",
         "timeout": 10
       }
     ],
     "PreToolUse": [
       {
-        "matcher": ".*(edit|write|replace|command|bash).*|^(?:.*[:/])?swarm$",
+        "matcher": ".*(edit|write|replace|command|bash).*|^(?:.*[:/_])?swarm(?:_manage|_control)?$",
         "hooks": [
           {
             "type": "command",
-            "command": "node .trellis/bin/cli.js hook pre-tool-use",
+            "command": "node ../.trellis/bin/cli.js hook pre-tool-use",
             "timeout": 10
           }
         ]
@@ -22,7 +22,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node .trellis/bin/cli.js hook stop",
+        "command": "node ../.trellis/bin/cli.js hook stop",
         "timeout": 10
       }
     ]

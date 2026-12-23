@@ -61,7 +61,7 @@ node .trellis/bin/cli.js diff-tests --base origin/main
 - **默认跨宿主套件**：`tlx init` —— 写入 `AGENTS.md`（含 3 行工作流路由）、`.trellis/.gitignore`、`.trellis/bin/`、`.trellis/tasks/` 与 `.agents/skills/tlx-{plan,build,verify,distill}/SKILL.md`，**默认不写入 `.agents/hooks.json`**。
 - **可选极薄 Antigravity Hook**：`tlx init --hooks` —— 在默认套件基础上写入/合并 `.agents/hooks.json`（老仓 `.agent/hooks.json` 会就地合并，不重复生成）。首次拉取或更新 Hook 后，在 Antigravity 中执行一次 `/hooks` 信任并新开会话即可生效。
 - **只升级仓内运行时**：`tlx init --bin-only` —— 仅强制刷新 `.trellis/bin/` 并清理孤儿 `.js`，绝不触碰已定制的 `AGENTS.md`、Skill 与 Hook。
-- **从老版 TrellisX 完整升级**：`tlx init --hooks --force`（或跨宿主仓用 `tlx init --force`）—— 刷新 `.trellis/bin/`、`.trellis/.gitignore`、内置 Skill 与 Hook，**永不覆盖已有的 `AGENTS.md`**。
+- **从老版 TrellisX 完整升级**：`tlx init --force`（或首次启用 Hook 用 `tlx init --hooks --force`）—— 刷新 `.trellis/bin/`、`.trellis/.gitignore` 与内置 Skill；若仓内已存在含 `trellisx` 节点的 `.agents/hooks.json` / `.agent/hooks.json` 会一并就地刷新，**永不覆盖已有的 `AGENTS.md`**。
 - **极简模式**：`tlx init --minimal` —— 仅写入 `AGENTS.md` 与 `.trellis/.gitignore`（不嵌入 `.trellis/bin/` 与 `.agents/`）。
 
 ---
