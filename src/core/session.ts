@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
@@ -57,9 +56,8 @@ export function writeSessionState(repoRoot: string, state: SessionState): void {
   writeJsonAtomic(sessionFilePath(repoRoot, state.sessionId), state);
 }
 
-export function computeInputFingerprint(input: unknown): string | null {
-  const trimmed = typeof input === "string" ? input.trim() : "";
-  return trimmed ? crypto.createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 16) : null;
+export function buildStatusSig(slug: string, status: string): string {
+  return `${slug}:${status}`;
 }
 
 export function clearSessionStatusSig(sess: SessionState): boolean {
@@ -114,11 +112,17 @@ export function recordReviewedTestDiffFingerprint(repoRoot: string, sessionId: s
   recordFingerprint(repoRoot, sessionId, "reviewedTestFingerprints", fingerprint);
 }
 
-export function bindSessionToTask(repoRoot: string, sessionId: string | undefined, taskRelDir: string, slug: string): SessionState {
+export function bindSessionToTask(
+  repoRoot: string,
+  sessionId: string | undefined,
+  taskRelDir: string,
+  slug: string,
+  status?: string,
+): SessionState {
   const sess = readSessionState(repoRoot, resolveSessionId(sessionId));
   sess.taskDir = toPosix(taskRelDir);
   sess.slug = slug;
-  sess.lastInjectedStatusSig = null;
+  sess.lastInjectedStatusSig = status === "planning" || status === "building" ? buildStatusSig(slug, status) : null;
   writeSessionState(repoRoot, sess);
   return sess;
 }

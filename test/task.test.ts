@@ -7,6 +7,7 @@ import test from "node:test";
 import { parseFlags } from "../src/cli.js";
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
+import { bindSessionToTask } from "../src/core/session.js";
 import {
   analyzePlanScope,
   archiveTask,
@@ -169,10 +170,12 @@ test("multi-user identity resolution, per-user task isolation, disambiguation, p
   }
 });
 
-test("useTask binds Handoff session without overwriting startedAt and clears lastInjectedStatusSig", () => {
+test("useTask binds Handoff session without overwriting startedAt and presets lastInjectedStatusSig", () => {
   const repo = makeTempRepo(false);
   try {
     const created = createTask(repo, "handoff-demo", "Handoff Demo", "sess-A");
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, "handoff-demo:planning");
+
     const sessBefore = readSessionState(repo, "sess-A");
     sessBefore.lastInjectedStatusSig = "stale-sig";
     fs.writeFileSync(
@@ -181,11 +184,16 @@ test("useTask binds Handoff session without overwriting startedAt and clears las
       "utf8",
     );
     useTask(repo, "handoff-demo", "sess-A");
-    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, null);
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, "handoff-demo:planning");
+
+    // Blocked startTask (placeholder gate) must NOT pollute planning status signature
+    assert.throws(() => startTask(repo, "handoff-demo", { sessionId: "sess-A" }), /template placeholder/);
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, "handoff-demo:planning");
 
     fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
     const started = startTask(repo, "handoff-demo", { sessionId: "sess-A" });
     const origStartedAt = started.record.startedAt;
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, "handoff-demo:building");
 
     // Session B attaches via useTask
     const bound = useTask(repo, "handoff-demo", "sess-B");
@@ -195,8 +203,21 @@ test("useTask binds Handoff session without overwriting startedAt and clears las
     const sessB = readSessionState(repo, "sess-B");
     assert.equal(sessB.slug, "handoff-demo");
     assert.equal(sessB.taskDir, bound.relDir);
-    assert.equal(sessB.lastInjectedStatusSig, null);
+    assert.equal(sessB.lastInjectedStatusSig, "handoff-demo:building");
     assert.equal(resolveActiveTask(repo, undefined, "sess-B")?.record.slug, "handoff-demo");
+
+    // bindSessionToTask clears lastInjectedStatusSig for omitted or archived status
+    bindSessionToTask(repo, "sess-B", bound.relDir, "handoff-demo");
+    assert.equal(readSessionState(repo, "sess-B").lastInjectedStatusSig, null);
+    bindSessionToTask(repo, "sess-B", bound.relDir, "handoff-demo", "archived");
+    assert.equal(readSessionState(repo, "sess-B").lastInjectedStatusSig, null);
+    bindSessionToTask(repo, "sess-B", bound.relDir, "handoff-demo", "building");
+    assert.equal(readSessionState(repo, "sess-B").lastInjectedStatusSig, "handoff-demo:building");
+
+    // archiveTask clears lastInjectedStatusSig across bound sessions
+    archiveTask(repo, "handoff-demo", "sess-A");
+    assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, null);
+    assert.equal(readSessionState(repo, "sess-B").lastInjectedStatusSig, null);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -411,9 +432,11 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
       /Slice scope gate blocked "mega-files".*--large/,
     );
     assert.equal(resolveActiveTask(repo, "mega-files")?.record.status, "planning");
+    assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:planning");
 
     const startedLarge = startTask(repo, "mega-files", { sessionId: "sess-mega", large: true });
     assert.equal(startedLarge.record.status, "building");
+    assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:building");
 
     const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
     fs.writeFileSync(path.join(t2.absDir, "plan.md"), manyTreePlan, "utf8");

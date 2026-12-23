@@ -154,7 +154,7 @@ export function createTask(repoRoot, rawSlug, title, sessionId, owner) {
     };
     writeJsonAtomic(path.join(absDir, "task.json"), record);
     fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
-    bindSessionToTask(repoRoot, sessionId, relDir, slug);
+    bindSessionToTask(repoRoot, sessionId, relDir, slug, record.status);
     return { relDir, absDir, record };
 }
 /**
@@ -166,7 +166,7 @@ export function useTask(repoRoot, slugOrDir, sessionId, owner) {
     if (!found) {
         throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`${repoCliCommand(repoRoot)} task list --all\` to inspect.`);
     }
-    bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug);
+    bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, found.record.status);
     return found;
 }
 export function isPlanPlaceholderUntouched(taskAbsDir) {
@@ -372,7 +372,7 @@ export function startTask(repoRoot, slugOrDir, options = {}) {
         found.record.startedAt = new Date().toISOString();
     }
     writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
-    bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug);
+    bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, found.record.status);
     return found;
 }
 function unwrapBalancedOuter(s, open, close) {

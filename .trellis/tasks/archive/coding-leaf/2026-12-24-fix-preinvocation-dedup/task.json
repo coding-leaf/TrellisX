@@ -1,0 +1,11 @@
+{
+  "slug": "fix-preinvocation-dedup",
+  "dirName": "2026-12-24-fix-preinvocation-dedup",
+  "title": "收口 PreInvocation 阶段去重与子代理豁免",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-23T18:02:57.601Z",
+  "baseCommit": "96bce570500ecc7dc1b11a459c8218abbfa9048a91c75a33a77ea18038660b5b",
+  "startedAt": "2026-12-23T18:11:56.310Z",
+  "archivedAt": "2026-12-23T18:20:08.249Z"
+}

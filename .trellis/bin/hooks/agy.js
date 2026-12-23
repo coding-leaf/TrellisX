@@ -3,12 +3,30 @@ import path from "node:path";
 import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
 import { DIR_RUNTIME, DIR_TRELLIS, findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
-import { clearSessionStatusSig, computeInputFingerprint, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, markSessionTouched, markUnboundHintShown, readSessionState, recordReviewedTestDiffFingerprint, recordStatusInjection, recordStopFingerprint, writeSessionState, } from "../core/session.js";
+import { buildStatusSig, clearSessionStatusSig, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, markSessionTouched, markUnboundHintShown, readSessionState, recordReviewedTestDiffFingerprint, recordStatusInjection, recordStopFingerprint, writeSessionState, } from "../core/session.js";
 import { checkSpecs } from "../core/spec.js";
 import { listActiveTasks, resolveActiveTask } from "../core/task.js";
 import { resolveUser } from "../core/user.js";
 const BRIDGE_CMD_RE = /(?:^|[\s;&|])(?:tlx(?:\.(?:cmd|ps1))?|node(?:\.exe)?\s+["']?(?:[^\s"']*[\\/])?(?:\.trellis[\\/]bin|dist)[\\/]cli\.js["']?)\s+(?:task|spec|diff-tests)\b/i;
 const SWARM_READONLY_OR_CLEANUP_ACTIONS = new Set(["status", "models", "kill"]);
+const SUBAGENT_MESSAGE_RE = /^\[Message\]\s+(?:timestamp=|sender=)/;
+const SWARM_DIR_RE = /\bSWARM_DIR=\S+/;
+const SWARM_SKILL_RE = /\bload\s+the\s+swarm_(?:monitor|narrator)\s+skill\b/i;
+function canEmitUnboundHint(data) {
+    if (typeof data.invocationNum === "number" && data.invocationNum > 0)
+        return false;
+    if (typeof data.initialNumSteps === "number" && data.initialNumSteps <= 0)
+        return false;
+    if (data.hookEventName === "PreInvocation" && data.initialNumSteps === undefined)
+        return false;
+    const trimmed = typeof data.lastUserInput === "string" ? data.lastUserInput.trim() : "";
+    if (!trimmed)
+        return false;
+    if (SUBAGENT_MESSAGE_RE.test(trimmed) || SWARM_DIR_RE.test(trimmed) || SWARM_SKILL_RE.test(trimmed)) {
+        return false;
+    }
+    return true;
+}
 function normalizeRepoKey(root) {
     const resolved = path.resolve(root);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -95,9 +113,14 @@ export function resolveHookRepoRoot(data) {
 export function handlePreInvocation(repoRoot, data) {
     const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
     const sess = readSessionState(repoRoot, sessionId);
-    const active = resolveActiveTask(repoRoot, undefined, sessionId);
+    const active = sess.taskDir ? resolveActiveTask(repoRoot, undefined, sessionId) : null;
     if (!active) {
         const cleared = clearSessionStatusSig(sess);
+        if (!canEmitUnboundHint(data)) {
+            if (cleared)
+                writeSessionState(repoRoot, sess);
+            return {};
+        }
         if (!sess.unboundHintShown) {
             const repoTasks = listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true });
             if (repoTasks.length > 0) {
@@ -112,7 +135,7 @@ export function handlePreInvocation(repoRoot, data) {
     }
     if (active.record.status !== "planning" && active.record.status !== "building")
         return {};
-    const sig = `${active.record.slug}:${active.record.status}:${computeInputFingerprint(data.lastUserInput) ?? "none"}`;
+    const sig = buildStatusSig(active.record.slug, active.record.status);
     if (sess.lastInjectedStatusSig === sig)
         return {};
     recordStatusInjection(repoRoot, sess, sig);

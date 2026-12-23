@@ -286,7 +286,7 @@ function main(): void {
         `Created task: ${created.relDir} (owner: ${created.record.owner}, status: ${created.record.status})`,
       );
       console.log(
-        `Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`.`,
+        `Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`. Only ${created.relDir}/** may be edited now.`,
       );
       return;
     }
@@ -299,7 +299,7 @@ function main(): void {
       console.log(`Attached session (${sessionId}) to: ${ownerTag}${bound.relDir} [${bound.record.status}]`);
       if (bound.record.status === "planning") {
         console.log(
-          `Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`.`,
+          `Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`. Only ${bound.relDir}/** may be edited now.`,
         );
       } else if (bound.record.status === "building") {
         console.log(

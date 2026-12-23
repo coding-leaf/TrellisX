@@ -254,7 +254,7 @@ function main() {
             const title = typeof flags.title === "string" ? flags.title : undefined;
             const created = createTask(repoRoot, slug, title, sessionId, explicitUser);
             console.log(`Created task: ${created.relDir} (owner: ${created.record.owner}, status: ${created.record.status})`);
-            console.log(`Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`.`);
+            console.log(`Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`. Only ${created.relDir}/** may be edited now.`);
             return;
         }
         if (sub === "use") {
@@ -265,7 +265,7 @@ function main() {
             const ownerTag = bound.record.owner ? `@${bound.record.owner} ` : "";
             console.log(`Attached session (${sessionId}) to: ${ownerTag}${bound.relDir} [${bound.record.status}]`);
             if (bound.record.status === "planning") {
-                console.log(`Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`.`);
+                console.log(`Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`. Only ${bound.relDir}/** may be edited now.`);
             }
             else if (bound.record.status === "building") {
                 console.log(`Next: implement per ${bound.relDir}/plan.md (tlx-build) -> read-only tlx-verify (run \`${cliHint} diff-tests\` / \`${cliHint} spec check\`) -> commit & \`${cliHint} task archive ${bound.record.slug}\`.`);

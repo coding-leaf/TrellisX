@@ -230,7 +230,7 @@ export function createTask(
   writeJsonAtomic(path.join(absDir, "task.json"), record);
   fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
 
-  bindSessionToTask(repoRoot, sessionId, relDir, slug);
+  bindSessionToTask(repoRoot, sessionId, relDir, slug, record.status);
 
   return { relDir, absDir, record };
 }
@@ -252,7 +252,7 @@ export function useTask(
     );
   }
 
-  bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug);
+  bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, found.record.status);
 
   return found;
 }
@@ -483,7 +483,7 @@ export function startTask(
   }
   writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
 
-  bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug);
+  bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, found.record.status);
 
   return found;
 }
