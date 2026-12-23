@@ -3,11 +3,30 @@ import path from "node:path";
 import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
 import { DIR_RUNTIME, DIR_TRELLIS, findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
-import { clearSessionStatusSig, computeInputFingerprint, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, markSessionTouched, markUnboundHintShown, readSessionState, recordReviewedTestDiffFingerprint, recordStatusInjection, recordStopFingerprint, writeSessionState, } from "../core/session.js";
+import { buildStatusSig, clearSessionStatusSig, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint, markSessionTouched, markUnboundHintShown, readSessionState, recordReviewedTestDiffFingerprint, recordStatusInjection, recordStopFingerprint, writeSessionState, } from "../core/session.js";
 import { checkSpecs } from "../core/spec.js";
 import { listActiveTasks, resolveActiveTask } from "../core/task.js";
 import { resolveUser } from "../core/user.js";
 const BRIDGE_CMD_RE = /(?:^|[\s;&|])(?:tlx(?:\.(?:cmd|ps1))?|node(?:\.exe)?\s+["']?(?:[^\s"']*[\\/])?(?:\.trellis[\\/]bin|dist)[\\/]cli\.js["']?)\s+(?:task|spec|diff-tests)\b/i;
+const SWARM_READONLY_OR_CLEANUP_ACTIONS = new Set(["status", "models", "kill"]);
+const SUBAGENT_MESSAGE_RE = /^\[Message\]\s+(?:timestamp=|sender=)/;
+const SWARM_DIR_RE = /\bSWARM_DIR=\S+/;
+const SWARM_SKILL_RE = /\bload\s+the\s+swarm_(?:monitor|narrator)\s+skill\b/i;
+function canEmitUnboundHint(data) {
+    if (typeof data.invocationNum === "number" && data.invocationNum > 0)
+        return false;
+    if (typeof data.initialNumSteps === "number" && data.initialNumSteps <= 0)
+        return false;
+    if (data.hookEventName === "PreInvocation" && data.initialNumSteps === undefined)
+        return false;
+    const trimmed = typeof data.lastUserInput === "string" ? data.lastUserInput.trim() : "";
+    if (!trimmed)
+        return false;
+    if (SUBAGENT_MESSAGE_RE.test(trimmed) || SWARM_DIR_RE.test(trimmed) || SWARM_SKILL_RE.test(trimmed)) {
+        return false;
+    }
+    return true;
+}
 function normalizeRepoKey(root) {
     const resolved = path.resolve(root);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -16,11 +35,17 @@ function classifyTool(rawToolName) {
     const name = String(rawToolName || "").trim().toLowerCase();
     if (!name)
         return "other";
+    if (/(?:^|[:/_])swarm(?:_manage|_control)?$/.test(name))
+        return "swarm";
     if (name.includes("edit") || name.includes("write") || name.includes("replace"))
         return "file-write";
     if (name.includes("command") || name.includes("bash"))
         return "command";
     return "other";
+}
+function extractSwarmAction(args) {
+    const val = args.action;
+    return typeof val === "string" ? val.trim().toLowerCase() : "";
 }
 function extractTargetFilePath(args) {
     for (const key of ["Path", "path", "TargetFile", "target_file", "file_path", "filePath"]) {
@@ -88,9 +113,14 @@ export function resolveHookRepoRoot(data) {
 export function handlePreInvocation(repoRoot, data) {
     const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
     const sess = readSessionState(repoRoot, sessionId);
-    const active = resolveActiveTask(repoRoot, undefined, sessionId);
+    const active = sess.taskDir ? resolveActiveTask(repoRoot, undefined, sessionId) : null;
     if (!active) {
         const cleared = clearSessionStatusSig(sess);
+        if (!canEmitUnboundHint(data)) {
+            if (cleared)
+                writeSessionState(repoRoot, sess);
+            return {};
+        }
         if (!sess.unboundHintShown) {
             const repoTasks = listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true });
             if (repoTasks.length > 0) {
@@ -105,7 +135,7 @@ export function handlePreInvocation(repoRoot, data) {
     }
     if (active.record.status !== "planning" && active.record.status !== "building")
         return {};
-    const sig = `${active.record.slug}:${active.record.status}:${computeInputFingerprint(data.lastUserInput) ?? "none"}`;
+    const sig = buildStatusSig(active.record.slug, active.record.status);
     if (sess.lastInjectedStatusSig === sig)
         return {};
     recordStatusInjection(repoRoot, sess, sig);
@@ -127,6 +157,29 @@ export function handlePreToolUse(repoRoot, data) {
     const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
     const convId = (data.conversationId || "").trim();
     const sessionId = sanitizeSessionId(convId || "default");
+    if (kind === "swarm") {
+        const active = resolveActiveTask(repoRoot, undefined, sessionId);
+        if (active?.record.status === "building")
+            return { decision: "allow" };
+        const action = extractSwarmAction(args);
+        if (action && SWARM_READONLY_OR_CLEANUP_ACTIONS.has(action)) {
+            return { decision: "allow" };
+        }
+        const cliCmd = repoCliCommand(repoRoot);
+        if (active?.record.status === "planning") {
+            return {
+                decision: "deny",
+                reason: `[tlx swarm gate] 当前任务 "${active.record.slug}" 处于 planning 态。` +
+                    `请先将 Swarm 分工与模型配置写入 ${active.relDir}/plan.md 呈交用户确认，` +
+                    `待批准并运行 \`${cliCmd} task start ${active.record.slug}\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+            };
+        }
+        return {
+            decision: "deny",
+            reason: `[tlx swarm gate] 请先执行 \`${cliCmd} task create <slug>\` 将 Swarm 分工与模型配置写入 plan.md 呈交用户确认，` +
+                `待批准并运行 \`${cliCmd} task start <slug>\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+        };
+    }
     if (kind === "file-write") {
         const rawTarget = extractTargetFilePath(args);
         if (!rawTarget)
@@ -198,7 +251,7 @@ export function handleStop(repoRoot, data) {
     }
     if (riskyTests.length > 0) {
         const testList = riskyTests.map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`).join(", ");
-        parts.push(`Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to confirm no existing assertions were weakened or deleted without justification.`);
+        parts.push(`Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to verify each change is an equivalent contract-evolution migration with full assertion coverage.`);
     }
     return { decision: "continue", reason: `[tlx stop gate] ${parts.join(" ")}` };
 }

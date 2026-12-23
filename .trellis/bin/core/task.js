@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isTestFilePath } from "./diff-tests.js";
 import { getHeadCommit, isGitRepo } from "./git.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 import { bindSessionToTask, readSessionState, resetSessionsForArchivedTask, resolveSessionId, sessionFilePath, writeSessionState, } from "./session.js";
@@ -153,7 +154,7 @@ export function createTask(repoRoot, rawSlug, title, sessionId, owner) {
     };
     writeJsonAtomic(path.join(absDir, "task.json"), record);
     fs.writeFileSync(path.join(absDir, "plan.md"), renderPlanTemplate(finalTitle), "utf8");
-    bindSessionToTask(repoRoot, sessionId, relDir, slug);
+    bindSessionToTask(repoRoot, sessionId, relDir, slug, record.status);
     return { relDir, absDir, record };
 }
 /**
@@ -165,7 +166,7 @@ export function useTask(repoRoot, slugOrDir, sessionId, owner) {
     if (!found) {
         throw new Error(`Active task "${slugOrDir}" not found under .trellis/tasks/. Run \`${repoCliCommand(repoRoot)} task list --all\` to inspect.`);
     }
-    bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug);
+    bindSessionToTask(repoRoot, sessionId, found.relDir, found.record.slug, found.record.status);
     return found;
 }
 export function isPlanPlaceholderUntouched(taskAbsDir) {
@@ -201,7 +202,8 @@ const SKIP_SECTION_HEADING_RE = /不动区|风险|决策与(?:理由|取舍)|已
 const SKIP_DEFERRED_LINE_RE = /^\s*(?:[-*+]|\d+\.)\s*(?:\*\*)?(?:留待后续|后续切片|暂不做|本片不做|决策与(?:理由|取舍)|已确认决策|(?:deferred|out\s+of\s+scope|confirmed\s+decisions?|decisions?\s*(?:&|and)\s*rationale)\b)/i;
 const PLAN_FILE_PATH_RE = /(?:^|[\s`("['├└│─、，,])([A-Za-z0-9_.\-\/]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|sql|xml|yml|yaml|json|md|html|css|scss|vue|svelte|sh|ps1|http|example|properties|toml|gradle))\b/g;
 const META_PLAN_FILE_RE = /(?:^|\/)(?:plan|delivery)\.md$|(?:^|\/)task\.json$|(?:^|\/)cli\.js$|(?:^|\/)\.trellis\/spec\//i;
-const TREE_ENTRY_RE = /[├└]──\s+\S+/;
+const TREE_ENTRY_RE = /[├└]──\s+([^\s#（(]+)/;
+const TEST_TREE_DIR_RE = /^(?:.*\/)?(?:tests?|__tests__)\/?$/i;
 function countLeadingIndent(line) {
     let cols = 0;
     for (const ch of line) {
@@ -223,6 +225,7 @@ export function analyzePlanScope(planText) {
     let fenceLang = "";
     let skipHeadingLevel = null;
     let skipItemIndent = null;
+    let skipTreePrefixLen = null;
     for (const line of lines) {
         const trimmed = line.trim();
         const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
@@ -235,12 +238,14 @@ export function analyzePlanScope(planText) {
                 fenceChar = marker[0];
                 fenceLen = marker.length;
                 fenceLang = (fenceMatch[2].trim().split(/\s+/)[0] ?? "").toLowerCase();
+                skipTreePrefixLen = null;
                 continue;
             }
             if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
                 fenceChar = null;
                 fenceLen = 0;
                 fenceLang = "";
+                skipTreePrefixLen = null;
                 continue;
             }
         }
@@ -248,10 +253,12 @@ export function analyzePlanScope(planText) {
             if (/^#\s+/.test(line)) {
                 skipHeadingLevel = null;
                 skipItemIndent = null;
+                skipTreePrefixLen = null;
             }
             const headingMatch = line.match(/^(#{2,4})\s+(.+)$/);
             if (headingMatch) {
                 skipItemIndent = null;
+                skipTreePrefixLen = null;
                 const level = headingMatch[1].length;
                 if (skipHeadingLevel !== null && level <= skipHeadingLevel) {
                     skipHeadingLevel = null;
@@ -265,6 +272,7 @@ export function analyzePlanScope(planText) {
                 continue;
             }
             if (trimmed === "") {
+                skipTreePrefixLen = null;
                 continue;
             }
             const indent = countLeadingIndent(line);
@@ -276,18 +284,37 @@ export function analyzePlanScope(planText) {
             }
             if (SKIP_DEFERRED_LINE_RE.test(line)) {
                 skipItemIndent = indent;
+                skipTreePrefixLen = null;
                 continue;
             }
         }
         else if (skipHeadingLevel !== null || skipItemIndent !== null || fenceLang === "mermaid") {
+            skipTreePrefixLen = null;
             continue;
         }
-        if (TREE_ENTRY_RE.test(line)) {
+        const treeMatch = TREE_ENTRY_RE.exec(line);
+        if (treeMatch) {
+            const markerCol = treeMatch.index;
+            if (skipTreePrefixLen !== null && markerCol > skipTreePrefixLen) {
+                continue;
+            }
+            skipTreePrefixLen = null;
+            const rawEntry = treeMatch[1].replace(/^[`'"(]+|[`'",;：:)]+$/g, "").replace(/^(?:\.\.?\/)+/, "");
+            const isTestDir = TEST_TREE_DIR_RE.test(rawEntry);
+            if (isTestDir || isTestFilePath(rawEntry)) {
+                if (isTestDir) {
+                    skipTreePrefixLen = markerCol;
+                }
+                continue;
+            }
             treeEntryCount += 1;
+        }
+        else {
+            skipTreePrefixLen = null;
         }
         for (const m of line.matchAll(PLAN_FILE_PATH_RE)) {
             const candidate = m[1].replace(/^(?:\.\.?\/)+/, "");
-            if (!candidate || META_PLAN_FILE_RE.test(candidate)) {
+            if (!candidate || META_PLAN_FILE_RE.test(candidate) || isTestFilePath(candidate)) {
                 continue;
             }
             rawPaths.add(candidate);
@@ -306,7 +333,7 @@ export function analyzePlanScope(planText) {
     filePaths.sort();
     const reasons = [];
     if (filePaths.length > MAX_SLICE_FILES) {
-        reasons.push(`references ${filePaths.length} distinct file paths (soft limit: ${MAX_SLICE_FILES})`);
+        reasons.push(`references ${filePaths.length} distinct core file paths (excluding tests; soft limit: ${MAX_SLICE_FILES})`);
     }
     if (treeEntryCount > MAX_SLICE_TREE_ENTRIES) {
         reasons.push(`contains ${treeEntryCount} directory-tree entries (soft limit: ${MAX_SLICE_TREE_ENTRIES})`);
@@ -345,7 +372,7 @@ export function startTask(repoRoot, slugOrDir, options = {}) {
         found.record.startedAt = new Date().toISOString();
     }
     writeJsonAtomic(path.join(found.absDir, "task.json"), found.record);
-    bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug);
+    bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, found.record.status);
     return found;
 }
 function unwrapBalancedOuter(s, open, close) {

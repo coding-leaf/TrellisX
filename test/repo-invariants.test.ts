@@ -8,7 +8,7 @@ import { BOOLEAN_FLAGS, parseFlags, SHORT_BOOLEAN_FLAGS, VALUE_FLAGS } from "../
 import { initProject } from "../src/core/init.js";
 import { archiveTask, createTask, startTask } from "../src/core/task.js";
 import { runAgyHook } from "../src/hooks/agy.js";
-import { AGY_PRE_TOOL_USE_MATCHER, TEMPLATE_AGY_HOOKS_JSON } from "../src/templates/content.js";
+import { AGY_PRE_TOOL_USE_MATCHER, CORE_SKILLS, TEMPLATE_AGY_HOOKS_JSON } from "../src/templates/content.js";
 
 const REPO_ROOT = process.cwd();
 
@@ -476,4 +476,32 @@ test("repo invariant: root AGENTS.md stays within minimal context budget (<= 600
   const agentsPath = path.join(REPO_ROOT, "AGENTS.md");
   const size = fs.statSync(agentsPath).size;
   assert.ok(size > 0 && size <= 600, `AGENTS.md is ${size} bytes; keep root instructions <= 600 bytes`);
+});
+
+test("repo invariant: .agents/skills/tlx-*/SKILL.md stays in exact sync with CORE_SKILLS (LF-normalized)", () => {
+  const skillsRoot = path.join(REPO_ROOT, ".agents/skills");
+  assert.equal(fs.existsSync(skillsRoot), true, ".agents/skills directory must exist");
+
+  const actualTlxSkills = fs
+    .readdirSync(skillsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("tlx-"))
+    .map((entry) => entry.name)
+    .sort();
+  const expectedTlxSkills = Object.keys(CORE_SKILLS).sort();
+  assert.deepEqual(
+    actualTlxSkills,
+    expectedTlxSkills,
+    ".agents/skills/tlx-* directories diverge from CORE_SKILLS in src/templates/content.ts",
+  );
+
+  for (const [skillName, expectedBody] of Object.entries(CORE_SKILLS)) {
+    const skillFile = path.join(skillsRoot, skillName, "SKILL.md");
+    assert.equal(fs.existsSync(skillFile), true, `Missing .agents/skills/${skillName}/SKILL.md`);
+    const actualBody = normalizeLf(fs.readFileSync(skillFile, "utf8"));
+    assert.equal(
+      actualBody,
+      normalizeLf(expectedBody),
+      `.agents/skills/${skillName}/SKILL.md diverges from CORE_SKILLS["${skillName}"] in src/templates/content.ts`,
+    );
+  }
 });

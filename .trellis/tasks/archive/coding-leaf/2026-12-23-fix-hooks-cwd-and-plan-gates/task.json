@@ -1,0 +1,11 @@
+{
+  "slug": "fix-hooks-cwd-and-plan-gates",
+  "dirName": "2026-12-23-fix-hooks-cwd-and-plan-gates",
+  "title": "Fix hook relative path, force-sync existing hooks, and enforce two-step tlx-plan gates",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-23T11:02:43.300Z",
+  "baseCommit": "07b6ccc7b3f6db72f5e4e2abc979e19b75be0c30df3d5a551f94ff8a33dbf03d",
+  "startedAt": "2026-12-23T11:04:20.438Z",
+  "archivedAt": "2026-12-23T11:11:34.256Z"
+}

@@ -22,7 +22,7 @@ import { recordCliReviewedTestDiff, runAgyHook } from "./hooks/agy.js";
 
 export { parseFlags };
 
-const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.4 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
+const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.6 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
   tlx init [--hooks] [--bin-only] [--minimal] [--force]
@@ -218,6 +218,7 @@ function main(): void {
           console.log(`      - ${line}`);
         }
       }
+      console.log("  Review: verify each change is an equivalent contract-evolution migration with full assertion coverage.");
     }
     if (res.addedTestFiles.length > 0) {
       console.log(`  Added new test files: ${res.addedTestFiles.join(", ")}`);
@@ -233,7 +234,7 @@ function main(): void {
     }
     if (strict && riskyTests.length > 0) {
       console.error(
-        `Strict check failed: ${riskyTests.length} existing test file(s) had assertions modified/removed or were deleted.`,
+        `Strict check failed: ${riskyTests.length} existing test file(s) modified/removed assertions or were deleted. Verify each change is an equivalent contract-evolution migration with full assertion coverage (use --strict for test-freeze gates).`,
       );
       process.exitCode = 1;
     }
@@ -285,7 +286,7 @@ function main(): void {
         `Created task: ${created.relDir} (owner: ${created.record.owner}, status: ${created.record.status})`,
       );
       console.log(
-        `Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`.`,
+        `Edit ${created.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${created.record.slug}\`. Only ${created.relDir}/** may be edited now.`,
       );
       return;
     }
@@ -298,7 +299,7 @@ function main(): void {
       console.log(`Attached session (${sessionId}) to: ${ownerTag}${bound.relDir} [${bound.record.status}]`);
       if (bound.record.status === "planning") {
         console.log(
-          `Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`.`,
+          `Next: finish ${bound.relDir}/plan.md, present it to the user, then run \`${cliHint} task start ${bound.record.slug}\`. Only ${bound.relDir}/** may be edited now.`,
         );
       } else if (bound.record.status === "building") {
         console.log(

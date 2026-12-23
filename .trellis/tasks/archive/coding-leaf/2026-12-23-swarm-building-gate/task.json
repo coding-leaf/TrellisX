@@ -1,0 +1,11 @@
+{
+  "slug": "swarm-building-gate",
+  "dirName": "2026-12-23-swarm-building-gate",
+  "title": "Swarm building-phase gate and tlx-plan alignment",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-23T10:23:23.768Z",
+  "baseCommit": "ff6280db325ccfa799561bac3de19e0cf3f4c6681915b58f787d515828b5bd3d",
+  "startedAt": "2026-12-23T10:27:23.247Z",
+  "archivedAt": "2026-12-23T10:41:15.475Z"
+}
