@@ -8,6 +8,7 @@ import { checkSpecs } from "../core/spec.js";
 import { listActiveTasks, resolveActiveTask } from "../core/task.js";
 import { resolveUser } from "../core/user.js";
 const BRIDGE_CMD_RE = /(?:^|[\s;&|])(?:tlx(?:\.(?:cmd|ps1))?|node(?:\.exe)?\s+["']?(?:[^\s"']*[\\/])?(?:\.trellis[\\/]bin|dist)[\\/]cli\.js["']?)\s+(?:task|spec|diff-tests)\b/i;
+const SWARM_READONLY_OR_CLEANUP_ACTIONS = new Set(["status", "models", "kill"]);
 function normalizeRepoKey(root) {
     const resolved = path.resolve(root);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -16,11 +17,17 @@ function classifyTool(rawToolName) {
     const name = String(rawToolName || "").trim().toLowerCase();
     if (!name)
         return "other";
+    if (name === "swarm" || /(?:^|[:/])swarm$/.test(name))
+        return "swarm";
     if (name.includes("edit") || name.includes("write") || name.includes("replace"))
         return "file-write";
     if (name.includes("command") || name.includes("bash"))
         return "command";
     return "other";
+}
+function extractSwarmAction(args) {
+    const val = args.action;
+    return typeof val === "string" ? val.trim().toLowerCase() : "";
 }
 function extractTargetFilePath(args) {
     for (const key of ["Path", "path", "TargetFile", "target_file", "file_path", "filePath"]) {
@@ -127,6 +134,29 @@ export function handlePreToolUse(repoRoot, data) {
     const args = toolCall.args && typeof toolCall.args === "object" ? toolCall.args : {};
     const convId = (data.conversationId || "").trim();
     const sessionId = sanitizeSessionId(convId || "default");
+    if (kind === "swarm") {
+        const active = resolveActiveTask(repoRoot, undefined, sessionId);
+        if (active?.record.status === "building")
+            return { decision: "allow" };
+        const action = extractSwarmAction(args);
+        if (action && SWARM_READONLY_OR_CLEANUP_ACTIONS.has(action)) {
+            return { decision: "allow" };
+        }
+        const cliCmd = repoCliCommand(repoRoot);
+        if (active?.record.status === "planning") {
+            return {
+                decision: "deny",
+                reason: `[tlx swarm gate] 当前任务 "${active.record.slug}" 处于 planning 态。` +
+                    `请先将 Swarm 分工与模型配置写入 ${active.relDir}/plan.md 呈交用户确认，` +
+                    `待批准并运行 \`${cliCmd} task start ${active.record.slug}\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+            };
+        }
+        return {
+            decision: "deny",
+            reason: `[tlx swarm gate] 请先执行 \`${cliCmd} task create <slug>\` 将 Swarm 分工与模型配置写入 plan.md 呈交用户确认，` +
+                `待批准并运行 \`${cliCmd} task start <slug>\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+        };
+    }
     if (kind === "file-write") {
         const rawTarget = extractTargetFilePath(args);
         if (!rawTarget)

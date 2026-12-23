@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*(edit|write|replace|command|bash).*",
+        "matcher": ".*(edit|write|replace|command|bash).*|^(?:.*[:/])?swarm$",
         "hooks": [
           {
             "type": "command",

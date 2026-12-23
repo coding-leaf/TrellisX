@@ -117,14 +117,14 @@ test("PreToolUse: planning guards only in-repo code file writes, never blocks sh
     }
     assert.equal(readSessionState(repo, "sess-plan").touched, false);
 
-    // Allowed during planning: active.relDir/**, .trellis/.runtime/**, out-of-repo, pathless tools, non-write tools
+    // Allowed during planning: active.relDir/**, .trellis/.runtime/**, out-of-repo, pathless tools, non-write tools, readonly swarm
     for (const [name, args] of [
       ["write_file", { Path: path.join(created.absDir, "plan.md") }],
       ["write_file", { Path: path.join(repo, ".trellis/.runtime/tmp.json") }],
       ["write_file", { Path: outsideFile }],
       ["edit_file", {}],
       ["read_file", { Path: path.join(repo, "src/app.ts") }],
-      ["swarm", { action: "add", workspace: "share" }],
+      ["swarm", { action: "status" }],
     ] as const) {
       assert.equal(toolUse(repo, "sess-plan", name, { ...args }).decision, "allow");
     }
@@ -169,6 +169,79 @@ test("PreToolUse: planning guards only in-repo code file writes, never blocks sh
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(outsideFile, { force: true });
+  }
+});
+
+test("PreToolUse: swarm gate requires building task for non-readonly actions and allowlists status/models/kill", () => {
+  const repo = makeRepo(false);
+  try {
+    // 1. Unbound session: deny spawn/setup/drive actions (including missing/unknown action & prefixed tool name)
+    for (const [toolName, args] of [
+      ["swarm", { action: "add", name: "worker-1", brief: "code", workspace: "share" }],
+      ["swarm", { action: "title", title: "Slice 1" }],
+      ["swarm", { action: "model", name: "worker-1", model: "flash" }],
+      ["swarm", { action: "init" }],
+      ["swarm", {}],
+      ["default_api:swarm", { action: "add", name: "worker-2" }],
+    ] as const) {
+      const res = toolUse(repo, "sess-unbound", toolName, { ...args });
+      assert.equal(res.decision, "deny");
+      assert.match(res.reason || "", /\[tlx swarm gate\]/);
+      assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task create <slug>/);
+      assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task start <slug>/);
+      assert.match(res.reason || "", /只读调研子代理/);
+    }
+    assert.equal(readSessionState(repo, "sess-unbound").touched, false);
+
+    // 2. Allowlist readonly & cleanup actions when unbound (case-insensitive & prefixed) + unrelated tools
+    for (const [toolName, args] of [
+      ["swarm", { action: "status" }],
+      ["swarm", { action: "models" }],
+      ["swarm", { action: "kill", name: "worker-1" }],
+      ["default_api:swarm", { action: " MODELS " }],
+      ["swarm", { action: "Kill", name: "worker-1" }],
+      ["mcp_swarm_docs", { action: "add" }],
+    ] as const) {
+      assert.equal(toolUse(repo, "sess-unbound", toolName, { ...args }).decision, "allow");
+    }
+
+    // 3. Planning session: deny spawn/setup/drive with task-specific guidance, still allow readonly/cleanup
+    const created = createTask(repo, "swarm-slice", "Swarm Slice", "sess-swarm");
+    for (const action of ["add", "title", "model", "init"] as const) {
+      const res = toolUse(repo, "sess-swarm", "swarm", { action });
+      assert.equal(res.decision, "deny");
+      assert.match(res.reason || "", /\[tlx swarm gate\]/);
+      assert.match(res.reason || "", /swarm-slice/);
+      assert.match(res.reason || "", new RegExp(`${created.relDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/plan\\.md`));
+      assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task start swarm-slice/);
+    }
+    for (const action of ["status", "models", "kill"] as const) {
+      assert.equal(toolUse(repo, "sess-swarm", "swarm", { action }).decision, "allow");
+    }
+
+    // End-to-end runAgyHook JSON gate in planning phase
+    const hookDenied = JSON.parse(
+      runAgyHook(
+        "pre-tool-use",
+        JSON.stringify({ conversationId: "sess-swarm", cwd: repo, toolCall: { name: "swarm", args: { action: "add", name: "w1" } } }),
+      ),
+    ) as { decision: string; reason?: string };
+    assert.equal(hookDenied.decision, "deny");
+    assert.match(hookDenied.reason || "", /task start swarm-slice/);
+
+    // 4. Building session: allow all swarm actions; after archive, gate re-engages
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan: Swarm Slice\n\nApproved.\n", "utf8");
+    startTask(repo, "swarm-slice", { sessionId: "sess-swarm" });
+    for (const action of ["add", "title", "model", "init", "status", "models", "kill"] as const) {
+      assert.equal(toolUse(repo, "sess-swarm", "swarm", { action }).decision, "allow");
+    }
+
+    archiveTask(repo, "swarm-slice", "sess-swarm");
+    const afterArchive = toolUse(repo, "sess-swarm", "swarm", { action: "add", name: "w2" });
+    assert.equal(afterArchive.decision, "deny");
+    assert.match(afterArchive.reason || "", /task create <slug>/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
 

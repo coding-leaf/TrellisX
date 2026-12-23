@@ -139,15 +139,18 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.ok(forced.created.includes(".agents/skills/tlx-plan/SKILL.md"));
     const refreshedPlanSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-plan/SKILL.md"), "utf8");
     assert.match(refreshedPlanSkill, /node \.trellis\/bin\/cli\.js task create/);
-    assert.match(refreshedPlanSkill, /本次仅围绕第一片查证源码并建 task/);
-    assert.match(refreshedPlanSkill, /优先派只读调研子代理查证/);
-    assert.match(refreshedPlanSkill, /源码可查证的事实直接读码确认/);
+    assert.match(refreshedPlanSkill, /第一步默认直接派只读调研子代理探路/);
+    assert.match(refreshedPlanSkill, /本次仅针对第一片发起调研并建 task/);
+    assert.match(refreshedPlanSkill, /源码可查证的事实通过调研确认/);
     assert.match(refreshedPlanSkill, /优先规划收口复用/);
     assert.match(refreshedPlanSkill, /同步迁移的调用方与既有测试文件/);
     assert.match(refreshedPlanSkill, /决策与理由/);
     assert.match(refreshedPlanSkill, /本片完结即止步交验收/);
     assert.match(refreshedPlanSkill, /互不重叠的文件组与共享契约/);
+    assert.match(refreshedPlanSkill, /`\/swarm` 指令或子代理模型偏好/);
     assert.match(refreshedPlanSkill, /用户确认后再执行/);
+    assert.match(refreshedPlanSkill, /进入 `building` 态，再启动 Swarm 建队与编码子代理派工/);
+    assert.match(refreshedPlanSkill, /后续切片通过新一轮 `task create` 与 `plan\.md` 开启独立闭环/);
     assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
     assert.ok(forced.created.includes(".agents/skills/tlx-build/SKILL.md"));
     const refreshedBuildSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-build/SKILL.md"), "utf8");
@@ -199,6 +202,12 @@ test("initProject with hooks: true installs .agents/hooks.json with narrowed mat
     };
     assert.equal(hooksJson.trellisx.PreInvocation[0]?.command, "node .trellis/bin/cli.js hook pre-invocation");
     assert.equal(hooksJson.trellisx.PreToolUse[0]?.matcher, AGY_PRE_TOOL_USE_MATCHER);
+    const matcherRe = new RegExp(`^(?:${AGY_PRE_TOOL_USE_MATCHER})$`);
+    assert.equal(matcherRe.test("edit_file"), true);
+    assert.equal(matcherRe.test("run_command"), true);
+    assert.equal(matcherRe.test("swarm"), true);
+    assert.equal(matcherRe.test("default_api:swarm"), true);
+    assert.equal(matcherRe.test("mcp_swarm_docs"), false);
     assert.equal(hooksJson.trellisx.PreToolUse[0]?.hooks[0]?.command, "node .trellis/bin/cli.js hook pre-tool-use");
     assert.equal(hooksJson.trellisx.Stop[0]?.command, "node .trellis/bin/cli.js hook stop");
   } finally {

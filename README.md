@@ -12,7 +12,7 @@ TrellisX 刻意**收束边界**，把重心放在能随前沿模型一起增值�
   - **轻量改动**：直接修改 → 跑验收命令 → 简短汇报。
   - **复杂任务**：`tlx-plan` 对齐并 `task create` → 确认后 `task start` 按 `tlx-build` 编码 → 独立只读 `tlx-verify`（`diff-tests` / 可选 `spec check`）→ 提交后 `task archive`。
   - **重复踩坑 / 纠偏**：`tlx-distill` 沉淀（确定性测试/Linter 优先，不写冗余文档）。
-- **可选极薄 Antigravity Hook（`--hooks`）**：只防糊涂误操作（`PreInvocation` 1 行状态/接力提示、显式 `planning` 期直观文件写护栏、简单 `TLX_SESSION_ID` 透传、`Stop` 轻量收尾审计），**明确不做** Shell AST 反绕过解析、不做无任务冷启动首轮锁、不偷读宿主私有日志。
+- **可选极薄 Antigravity Hook（`--hooks`）**：只防糊涂误操作（`PreInvocation` 1 行状态/接力提示、显式 `planning` 期直观文件写护栏、未进 `building` 态时的 `swarm` 建队/派工白名单护栏、简单 `TLX_SESSION_ID` 透传、`Stop` 轻量收尾审计），**明确不做** Shell AST 反绕过解析、不做无任务冷启动首轮锁、不偷读宿主私有日志。
 - **可选零开销 Spec**：能写成测试/Linter 的约束优先进代码；仅对看源码推不出的外部契约或路径暗坑启用 `.trellis/spec/`，无 Spec 时 O(1) 早退。
 
 ---
