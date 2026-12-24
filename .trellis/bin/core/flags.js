@@ -3,6 +3,7 @@ export const BOOLEAN_FLAGS = new Set([
     "help",
     "minimal",
     "hooks",
+    "codex-hooks",
     "bin-only",
     "strict",
     "clear",

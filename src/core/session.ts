@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isCodexHooksConfigured } from "./codex-hooks.js";
 import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJsonAtomic } from "./paths.js";
 
 const MAX_FINGERPRINTS = 20;
@@ -16,8 +17,33 @@ export interface SessionState {
   updatedAt: string;
 }
 
-export function resolveSessionId(explicit?: string): string {
-  return sanitizeSessionId(explicit || process.env.TLX_SESSION_ID || "default");
+export interface ResolvedCliSession {
+  sessionId: string;
+  hasExplicitOrMapped: boolean;
+}
+
+function trimNonEmpty(raw?: string | null): string {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function resolveCliSession(repoRoot?: string, explicit?: string): ResolvedCliSession {
+  const explicitRaw = trimNonEmpty(explicit);
+  if (explicitRaw) {
+    return { sessionId: sanitizeSessionId(explicitRaw), hasExplicitOrMapped: true };
+  }
+  const tlxEnvRaw = trimNonEmpty(process.env.TLX_SESSION_ID);
+  if (tlxEnvRaw) {
+    return { sessionId: sanitizeSessionId(tlxEnvRaw), hasExplicitOrMapped: true };
+  }
+  const codexEnvRaw = trimNonEmpty(process.env.CODEX_THREAD_ID);
+  if (codexEnvRaw && repoRoot && isCodexHooksConfigured(repoRoot)) {
+    return { sessionId: sanitizeSessionId(codexEnvRaw), hasExplicitOrMapped: true };
+  }
+  return { sessionId: "default", hasExplicitOrMapped: false };
+}
+
+export function resolveSessionId(explicit?: string, repoRoot?: string): string {
+  return resolveCliSession(repoRoot, explicit).sessionId;
 }
 
 export function sessionFilePath(repoRoot: string, sessionId: string): string {
@@ -119,7 +145,7 @@ export function bindSessionToTask(
   slug: string,
   status?: string,
 ): SessionState {
-  const sess = readSessionState(repoRoot, resolveSessionId(sessionId));
+  const sess = readSessionState(repoRoot, resolveSessionId(sessionId, repoRoot));
   sess.taskDir = toPosix(taskRelDir);
   sess.slug = slug;
   sess.lastInjectedStatusSig = status === "planning" || status === "building" ? buildStatusSig(slug, status) : null;

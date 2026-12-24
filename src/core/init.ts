@@ -7,12 +7,14 @@ import {
   TEMPLATE_AGY_HOOKS_JSON,
   TEMPLATE_TRELLIS_GITIGNORE,
 } from "../templates/content.js";
+import { prepareCodexHooksMerge, writeCodexHooksPlan } from "./codex-hooks.js";
 import { DIR_TRELLIS, readJson, toPosix } from "./paths.js";
 
 export interface InitOptions {
   force?: boolean;
   minimal?: boolean;
   hooks?: boolean;
+  codexHooks?: boolean;
   binOnly?: boolean;
 }
 
@@ -21,6 +23,7 @@ export interface InitResult {
   skipped: string[];
   warnings: string[];
   hooksPath: string | null;
+  codexHooksPath: string | null;
 }
 
 const BIN_PACKAGE_JSON = '{\n  "type": "module"\n}\n';
@@ -117,12 +120,19 @@ export function initProject(repoRoot: string, options: InitOptions = {}): InitRe
   const force = Boolean(options.force);
   const minimal = Boolean(options.minimal);
   const hooks = Boolean(options.hooks);
+  const codexHooks = Boolean(options.codexHooks);
   const binOnly = Boolean(options.binOnly);
   if (minimal && (hooks || binOnly)) {
     throw new Error("--minimal cannot be combined with --hooks or --bin-only.");
   }
+  if (minimal && codexHooks) {
+    throw new Error("--minimal cannot be combined with --codex-hooks.");
+  }
   if (binOnly && hooks) {
     throw new Error("--bin-only cannot be combined with --hooks.");
+  }
+  if (binOnly && codexHooks) {
+    throw new Error("--bin-only cannot be combined with --codex-hooks.");
   }
   const created: string[] = [];
   const skipped: string[] = [];
@@ -135,8 +145,12 @@ export function initProject(repoRoot: string, options: InitOptions = {}): InitRe
       skipped,
       warnings,
       hooksPath: null,
+      codexHooksPath: null,
     };
   }
+
+  // Validate any existing .codex/hooks.json before mutating repo files so malformed configs fail cleanly.
+  const codexPlan = codexHooks ? prepareCodexHooksMerge(repoRoot) : null;
 
   // AGENTS.md is user-owned project guidance: create when missing, never clobber on --force.
   writeIfMissingOrForce(repoRoot, "AGENTS.md", TEMPLATE_AGENTS_MD, false, created, skipped);
@@ -155,6 +169,7 @@ export function initProject(repoRoot: string, options: InitOptions = {}): InitRe
       skipped,
       warnings,
       hooksPath: null,
+      codexHooksPath: null,
     };
   }
 
@@ -183,79 +198,76 @@ export function initProject(repoRoot: string, options: InitOptions = {}): InitRe
 
   const hooksRel = !hasPluralHooks && hasLegacyHooks ? legacyHooksRel : pluralHooksRel;
   const hooksAbs = hooksRel === legacyHooksRel ? legacyHooksAbs : pluralHooksAbs;
+  let hooksPath: string | null = null;
 
   if (!hooks) {
-    if (!force || (!hasPluralHooks && !hasLegacyHooks)) {
-      return {
-        created,
-        skipped,
-        warnings,
-        hooksPath: null,
-      };
+    if (force && (hasPluralHooks || hasLegacyHooks)) {
+      const existing = readJson<Record<string, unknown>>(hooksAbs);
+      if (existing && Object.prototype.hasOwnProperty.call(existing, "trellisx")) {
+        if (hasPluralHooks && hasLegacyHooks) {
+          warnings.push(
+            `Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`,
+          );
+        }
+        const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as Record<string, unknown>;
+        const merged = { ...existing, trellisx: tlxHookObj.trellisx };
+        fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
+        created.push(hooksRel);
+        hooksPath = hooksRel;
+      }
     }
-    const existing = readJson<Record<string, unknown>>(hooksAbs);
-    if (!existing || !Object.prototype.hasOwnProperty.call(existing, "trellisx")) {
-      return {
-        created,
-        skipped,
-        warnings,
-        hooksPath: null,
-      };
-    }
+  } else {
     if (hasPluralHooks && hasLegacyHooks) {
       warnings.push(
         `Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`,
       );
     }
+
+    // Merge hooks.json without clobbering unrelated user hooks; warn explicitly on malformed JSON
     const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as Record<string, unknown>;
-    const merged = { ...existing, trellisx: tlxHookObj.trellisx };
-    fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
-    created.push(hooksRel);
-    return {
-      created,
-      skipped,
-      warnings,
-      hooksPath: hooksRel,
-    };
-  }
-
-  if (hasPluralHooks && hasLegacyHooks) {
-    warnings.push(
-      `Both ${pluralHooksRel} and ${legacyHooksRel} exist — merged into ${pluralHooksRel}; remove ${legacyHooksRel} to avoid duplicate hooks.`,
-    );
-  }
-
-  // Merge hooks.json without clobbering unrelated user hooks; warn explicitly on malformed JSON
-  const tlxHookObj = JSON.parse(TEMPLATE_AGY_HOOKS_JSON) as Record<string, unknown>;
-  if (fs.existsSync(hooksAbs)) {
-    const existing = readJson<Record<string, unknown>>(hooksAbs);
-    if (!existing) {
-      if (force) {
-        fs.writeFileSync(hooksAbs, TEMPLATE_AGY_HOOKS_JSON, "utf8");
+    if (fs.existsSync(hooksAbs)) {
+      const existing = readJson<Record<string, unknown>>(hooksAbs);
+      if (!existing) {
+        if (force) {
+          fs.writeFileSync(hooksAbs, TEMPLATE_AGY_HOOKS_JSON, "utf8");
+          created.push(hooksRel);
+        } else {
+          warnings.push(
+            `${hooksRel} exists but is not valid JSON — skipped merging \`trellisx\` hook. Fix JSON syntax or rerun with --force.`,
+          );
+          skipped.push(hooksRel);
+        }
+      } else if (!existing.trellisx || force) {
+        const merged = { ...existing, trellisx: tlxHookObj.trellisx };
+        fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
         created.push(hooksRel);
       } else {
-        warnings.push(
-          `${hooksRel} exists but is not valid JSON — skipped merging \`trellisx\` hook. Fix JSON syntax or rerun with --force.`,
-        );
         skipped.push(hooksRel);
       }
-    } else if (!existing.trellisx || force) {
-      const merged = { ...existing, trellisx: tlxHookObj.trellisx };
-      fs.writeFileSync(hooksAbs, JSON.stringify(merged, null, 2) + "\n", "utf8");
-      created.push(hooksRel);
     } else {
-      skipped.push(hooksRel);
+      fs.mkdirSync(path.dirname(hooksAbs), { recursive: true });
+      fs.writeFileSync(hooksAbs, TEMPLATE_AGY_HOOKS_JSON, "utf8");
+      created.push(hooksRel);
     }
-  } else {
-    fs.mkdirSync(path.dirname(hooksAbs), { recursive: true });
-    fs.writeFileSync(hooksAbs, TEMPLATE_AGY_HOOKS_JSON, "utf8");
-    created.push(hooksRel);
+    hooksPath = hooksRel;
+  }
+
+  let codexHooksPath: string | null = null;
+  if (codexPlan) {
+    writeCodexHooksPlan(codexPlan);
+    if (codexPlan.status === "unchanged") {
+      skipped.push(codexPlan.relPath);
+    } else {
+      created.push(codexPlan.relPath);
+    }
+    codexHooksPath = codexPlan.relPath;
   }
 
   return {
     created,
     skipped,
     warnings,
-    hooksPath: hooksRel,
+    hooksPath,
+    codexHooksPath,
   };
 }

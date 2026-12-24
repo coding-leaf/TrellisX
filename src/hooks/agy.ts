@@ -1,16 +1,18 @@
-import crypto from "node:crypto";
 import path from "node:path";
-import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff, type ModifiedTestFile } from "../core/diff-tests.js";
-import { isGitRepo, resolveGitCommit } from "../core/git.js";
-import { DIR_RUNTIME, DIR_TRELLIS, findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
+import { computeTestDiffFingerprint, type ModifiedTestFile } from "../core/diff-tests.js";
+import { findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
+import { markSessionTouched, recordReviewedTestDiffFingerprint } from "../core/session.js";
+import { resolveActiveTask } from "../core/task.js";
 import {
-  buildStatusSig, clearSessionStatusSig, hasReviewedTestDiffFingerprint, hasSeenStopFingerprint,
-  markSessionTouched, markUnboundHintShown, readSessionState, recordReviewedTestDiffFingerprint,
-  recordStatusInjection, recordStopFingerprint, writeSessionState,
-} from "../core/session.js";
-import { checkSpecs } from "../core/spec.js";
-import { listActiveTasks, resolveActiveTask } from "../core/task.js";
-import { resolveUser } from "../core/user.js";
+  evaluateStatusInjection,
+  evaluateStopAudit,
+  formatPlanningGateReason,
+  isAllowedInPlanning,
+  isHooksDisabled,
+  isTouchedTarget,
+  parseHookPayload,
+  resolveTargetPath,
+} from "./shared.js";
 
 export interface AgyHookInput {
   conversationId?: string;
@@ -151,43 +153,8 @@ export function resolveHookRepoRoot(data: AgyHookInput): string | null {
 
 export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreInvocationOutput {
   const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
-  const sess = readSessionState(repoRoot, sessionId);
-  const active = sess.taskDir ? resolveActiveTask(repoRoot, undefined, sessionId) : null;
-
-  if (!active) {
-    const cleared = clearSessionStatusSig(sess);
-    if (!canEmitUnboundHint(data)) {
-      if (cleared) writeSessionState(repoRoot, sess);
-      return {};
-    }
-    if (!sess.unboundHintShown) {
-      const repoTasks = listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true });
-      if (repoTasks.length > 0) {
-        markUnboundHintShown(repoRoot, sess);
-        const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
-        return injectMessage(
-          `[tlx] Active task(s) in repo: ${summary}. Run \`${repoCliCommand(repoRoot)} task use <slug>\` to continue; ignore for unrelated work.`,
-        );
-      }
-    }
-    if (cleared) writeSessionState(repoRoot, sess);
-    return {};
-  }
-
-  if (active.record.status !== "planning" && active.record.status !== "building") return {};
-
-  const sig = buildStatusSig(active.record.slug, active.record.status);
-  if (sess.lastInjectedStatusSig === sig) return {};
-
-  recordStatusInjection(repoRoot, sess, sig);
-  const cliCmd = repoCliCommand(repoRoot);
-  const statusLine =
-    active.record.status === "planning"
-      ? `[tlx] task=${active.record.slug} (${active.relDir}) | status=planning\n` +
-        `Next: finish plan.md, present to user, then run \`${cliCmd} task start ${active.record.slug}\` after approval. Only ${active.relDir}/** may be edited now.`
-      : `[tlx] task=${active.record.slug} (${active.relDir}) | status=building\n` +
-        `Next: implement per plan.md (tlx-build) -> read-only tlx-verify (and \`${cliCmd} spec check\` if specs exist) -> commit & \`${cliCmd} task archive ${active.record.slug}\`.`;
-  return injectMessage(statusLine);
+  const message = evaluateStatusInjection(repoRoot, sessionId, canEmitUnboundHint(data));
+  return message ? injectMessage(message) : {};
 }
 
 export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolUseOutput {
@@ -234,24 +201,19 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
     if (!rawTarget) return { decision: "allow" };
 
     const baseCwd = (typeof data.cwd === "string" && data.cwd.trim()) || repoRoot;
-    const absTarget = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseCwd, rawTarget);
+    const absTarget = resolveTargetPath(baseCwd, rawTarget);
     if (!isPathInside(repoRoot, absTarget)) return { decision: "allow" };
 
     const active = resolveActiveTask(repoRoot, undefined, sessionId);
-    if (active?.record.status === "planning") {
-      const runtimeAbs = path.resolve(repoRoot, DIR_TRELLIS, DIR_RUNTIME);
-      if (!isPathInside(active.absDir, absTarget) && !isPathInside(runtimeAbs, absTarget)) {
-        const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
-        return {
-          decision: "deny",
-          reason:
-            `[tlx planning gate] Task "${active.record.slug}" is in planning phase; editing "${rel}" is blocked. ` +
-            `Only "${active.relDir}/**" may be edited during planning. Present plan.md to the user and run \`${repoCliCommand(repoRoot)} task start ${active.record.slug}\` after approval.`,
-        };
-      }
+    if (active?.record.status === "planning" && !isAllowedInPlanning(repoRoot, active, absTarget)) {
+      const rel = relPosix(repoRoot, absTarget) ?? rawTarget;
+      return {
+        decision: "deny",
+        reason: formatPlanningGateReason(repoRoot, active, [rel]),
+      };
     }
 
-    if (!isPathInside(path.resolve(repoRoot, DIR_TRELLIS), absTarget)) {
+    if (isTouchedTarget(repoRoot, absTarget)) {
       markSessionTouched(repoRoot, sessionId);
     }
     return { decision: "allow" };
@@ -269,43 +231,8 @@ export function handleStop(repoRoot: string, data: AgyHookInput): StopOutput {
   if (data.fullyIdle === false || data.continuationActive === true) return {};
 
   const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
-  const sess = readSessionState(repoRoot, sessionId);
-  const active = sess.taskDir ? resolveActiveTask(repoRoot, undefined, sessionId) : null;
-  if (active?.record.status === "planning") return {};
-  if (active?.record.status !== "building" && !sess.touched) return {};
-
-  const taskBase = active?.record.baseCommit;
-  const baseCommit = taskBase && isGitRepo(repoRoot) ? resolveGitCommit(repoRoot, taskBase) : null;
-  const specRes = checkSpecs(repoRoot, { baseCommit });
-  const allRiskyTests = filterRiskyModifiedTests(scanTestDiff(repoRoot, baseCommit));
-  const testFp = computeTestDiffFingerprint(allRiskyTests);
-  const riskyTests = testFp && hasReviewedTestDiffFingerprint(repoRoot, sessionId, testFp) ? [] : allRiskyTests;
-
-  if (specRes.stale.length === 0 && riskyTests.length === 0) return {};
-
-  const fpPayload = JSON.stringify({
-    stale: specRes.stale.map((s) => ({ spec: s.spec, changed: [...s.changedFiles].sort() })).sort((a, b) => a.spec.localeCompare(b.spec)),
-    tests: riskyTests
-      .map((t) => ({ file: t.file, del: t.deletedEntireFile, cnt: t.removedLineCount, lines: t.suspectedAssertionLines }))
-      .sort((a, b) => a.file.localeCompare(b.file)),
-  });
-  const fingerprint = crypto.createHash("sha256").update(fpPayload, "utf8").digest("hex").slice(0, 16);
-  if (hasSeenStopFingerprint(repoRoot, sessionId, fingerprint)) return {};
-  recordStopFingerprint(repoRoot, sessionId, fingerprint);
-
-  const cliCmd = repoCliCommand(repoRoot);
-  const parts: string[] = [];
-  if (specRes.stale.length > 0) {
-    const staleList = specRes.stale
-      .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
-      .join("; ");
-    parts.push(`Stale Spec(s): ${staleList}. Run \`${cliCmd} spec check\` and sync affected Spec(s) if contracts/boundaries changed.`);
-  }
-  if (riskyTests.length > 0) {
-    const testList = riskyTests.map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`).join(", ");
-    parts.push(`Existing test assertion diff detected in: ${testList}. Run \`${cliCmd} diff-tests\` to verify each change is an equivalent contract-evolution migration with full assertion coverage.`);
-  }
-  return { decision: "continue", reason: `[tlx stop gate] ${parts.join(" ")}` };
+  const reason = evaluateStopAudit(repoRoot, sessionId);
+  return reason ? { decision: "continue", reason } : {};
 }
 
 export function recordCliReviewedTestDiff(repoRoot: string, explicitSessionId: string, riskyTests: ModifiedTestFile[]): void {
@@ -322,13 +249,13 @@ export function recordCliReviewedTestDiff(repoRoot: string, explicitSessionId: s
 
 export function runAgyHook(mode: string, rawStdin: string): string {
   const fallback: PreInvocationOutput | PreToolUseOutput | StopOutput = mode === "pre-tool-use" ? { decision: "allow" } : {};
-  if (process.env.TLX_DISABLE_HOOKS === "1" || process.env.TRELLIS_DISABLE_HOOKS === "1") {
+  if (isHooksDisabled()) {
     return JSON.stringify(fallback);
   }
 
   try {
-    const parsed: unknown = rawStdin.trim() ? JSON.parse(rawStdin) : {};
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return JSON.stringify(fallback);
+    const parsed = parseHookPayload(rawStdin);
+    if (!parsed) return JSON.stringify(fallback);
     const data = parsed as AgyHookInput;
 
     if (mode === "pre-invocation") {

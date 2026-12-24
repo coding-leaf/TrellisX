@@ -7,20 +7,23 @@ import { parseFlags } from "./core/flags.js";
 import { getGitRepoRoot, isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot, REPO_CLI_CMD, repoCliCommand } from "./core/paths.js";
+import { resolveCliSession } from "./core/session.js";
 import { ackSpecs, checkSpecs, matchSpecs } from "./core/spec.js";
-import { archiveTask, createTask, listActiveTasks, resolveActiveTask, resolveSessionId, startTask, useTask, } from "./core/task.js";
+import { archiveTask, createTask, listActiveTasks, resolveActiveTask, startTask, useTask, } from "./core/task.js";
 import { clearLocalUser, resolveUser, setLocalUser } from "./core/user.js";
 import { recordCliReviewedTestDiff, runAgyHook } from "./hooks/agy.js";
+import { runCodexHook } from "./hooks/codex.js";
 export { parseFlags };
 const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.6 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
-  tlx init [--hooks] [--bin-only] [--minimal] [--force]
+  tlx init [--hooks] [--bin-only] [--minimal] [--force] [--codex-hooks]
       Default: cross-host self-contained kit (AGENTS.md + .trellis/.gitignore + .trellis/bin/ + .trellis/tasks/ + .agents/skills).
-      --hooks     Opt-in thin Antigravity hooks (.agents/hooks.json) in addition to the default kit.
-      --bin-only  Force-sync .trellis/bin/ runtime only without touching AGENTS.md, skills, or hooks.
-      --minimal   Only write AGENTS.md and .trellis/.gitignore.
-      --force     Overwrite managed files (never clobbers AGENTS.md).
+      --hooks        Opt-in thin Antigravity hooks (.agents/hooks.json) in addition to the default kit.
+      --codex-hooks  Opt-in thin Codex CLI hooks (.codex/hooks.json) in addition to the default kit.
+      --bin-only     Force-sync .trellis/bin/ runtime only without touching AGENTS.md, skills, or hooks.
+      --minimal      Only write AGENTS.md and .trellis/.gitignore.
+      --force        Overwrite managed files (never clobbers AGENTS.md).
 
   tlx user [<name> | --clear]
       Show, override (.trellis/.runtime/user), or clear the local developer user identity.
@@ -36,8 +39,8 @@ Usage:
   tlx diff-tests [--base <ref>] [--strict] [--session <id>]
       Deterministic scan of modified/deleted existing test assertions (resolves merge-base vs working tree)
 
-  tlx hook <pre-invocation|pre-tool-use|stop>
-      Optional Antigravity hook runner (enabled via \`tlx init --hooks\`)
+  tlx hook <pre-invocation|pre-tool-use|stop|codex>
+      Optional Antigravity or Codex CLI hook runner (enabled via \`tlx init --hooks\` / \`tlx init --codex-hooks\`)
 `;
 const SPEC_HELP_TEXT = `TrellisX Spec — Optional path-bound gotchas, external contracts & architectural decisions (.trellis/spec/*.md)
 
@@ -130,7 +133,8 @@ function main() {
     if (cmd === "hook") {
         const mode = (rest[0] || "").trim().toLowerCase();
         const stdin = readAllStdin();
-        process.stdout.write(runAgyHook(mode, stdin) + "\n");
+        const out = mode === "codex" ? runCodexHook(stdin) : runAgyHook(mode, stdin);
+        process.stdout.write(out + "\n");
         return;
     }
     if (cmd === "init") {
@@ -138,11 +142,13 @@ function main() {
         const targetDir = process.cwd();
         const minimal = Boolean(flags.minimal);
         const hooks = Boolean(flags.hooks);
+        const codexHooks = Boolean(flags["codex-hooks"]);
         const binOnly = Boolean(flags["bin-only"]);
         const res = initProject(targetDir, {
             force: Boolean(flags.force || flags.f),
             minimal,
             hooks,
+            codexHooks,
             binOnly,
         });
         console.log(`Initialized TrellisX in ${path.resolve(targetDir)}`);
@@ -159,13 +165,17 @@ function main() {
         if (res.hooksPath && res.created.includes(res.hooksPath)) {
             console.log(`  Note: ${res.hooksPath} changed — run /hooks to re-trust and open a new Agent session so the updated hooks take effect.`);
         }
+        if (res.codexHooksPath && res.created.includes(res.codexHooksPath)) {
+            console.log(`  Note: ${res.codexHooksPath} changed — in a trusted project, review/trust changes with /hooks and open a new Codex session so the updated hooks take effect.`);
+        }
         return;
     }
     if (cmd === "diff-tests") {
         const { flags } = parseFlags(rest);
         const strict = Boolean(flags.strict);
         const { repoRoot, hasTrellis } = resolveDiffTestsRepoRoot();
-        const sessionId = typeof flags.session === "string" ? flags.session : resolveSessionId();
+        const resolvedSession = resolveCliSession(hasTrellis ? repoRoot : undefined, typeof flags.session === "string" ? flags.session : undefined);
+        const sessionId = resolvedSession.sessionId;
         let baseCommit = null;
         if (hasTrellis) {
             const resolved = resolveDefaultBaseCommit(repoRoot, flags.base, sessionId);
@@ -202,13 +212,8 @@ function main() {
         if (res.addedTestFiles.length > 0) {
             console.log(`  Added new test files: ${res.addedTestFiles.join(", ")}`);
         }
-        if (hasTrellis) {
-            const explicitSessionId = (typeof flags.session === "string" && flags.session.trim()) ||
-                (process.env.TLX_SESSION_ID && process.env.TLX_SESSION_ID.trim()) ||
-                "";
-            if (explicitSessionId) {
-                recordCliReviewedTestDiff(repoRoot, explicitSessionId, riskyTests);
-            }
+        if (hasTrellis && resolvedSession.hasExplicitOrMapped) {
+            recordCliReviewedTestDiff(repoRoot, sessionId, riskyTests);
         }
         if (strict && riskyTests.length > 0) {
             console.error(`Strict check failed: ${riskyTests.length} existing test file(s) modified/removed assertions or were deleted. Verify each change is an equivalent contract-evolution migration with full assertion coverage (use --strict for test-freeze gates).`);
@@ -245,7 +250,7 @@ function main() {
     if (cmd === "task") {
         const sub = rest[0];
         const { positional, flags } = parseFlags(rest.slice(1));
-        const sessionId = typeof flags.session === "string" ? flags.session : resolveSessionId();
+        const sessionId = resolveCliSession(repoRoot, typeof flags.session === "string" ? flags.session : undefined).sessionId;
         const explicitUser = typeof flags.user === "string" ? flags.user : undefined;
         if (sub === "create") {
             const slug = positional[0];
@@ -338,7 +343,7 @@ function main() {
     if (cmd === "spec") {
         const sub = rest[0];
         const { positional, flags } = parseFlags(rest.slice(1));
-        const sessionId = typeof flags.session === "string" ? flags.session : resolveSessionId();
+        const sessionId = resolveCliSession(repoRoot, typeof flags.session === "string" ? flags.session : undefined).sessionId;
         if (sub === "match") {
             let baseCommit = null;
             if (positional.length === 0 || typeof flags.base === "string") {

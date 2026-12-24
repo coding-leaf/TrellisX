@@ -3,6 +3,7 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "help",
   "minimal",
   "hooks",
+  "codex-hooks",
   "bin-only",
   "strict",
   "clear",

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { CODEX_HOOK_COMMAND, CODEX_PRE_TOOL_USE_MATCHER, isCodexHooksConfigured, isTlxCodexHookCommand, isTlxCodexHookHandler } from "../src/core/codex-hooks.js";
 import { initProject } from "../src/core/init.js";
+import { hasReviewedTestDiffFingerprint, readSessionState, resolveCliSession, resolveSessionId } from "../src/core/session.js";
+import { createTask, startTask } from "../src/core/task.js";
 import { AGY_PRE_TOOL_USE_MATCHER, HOOK_CLI_CMD } from "../src/templates/content.js";
 
 test("default initProject creates cross-host self-contained kit without .agents/hooks.json", () => {
@@ -459,6 +462,548 @@ test("CLI init wires --hooks, --bin-only, --minimal, and rejects invalid flag co
       () => execFileSync(process.execPath, [cliJs, "init", "--minimal", "--hooks"], { cwd: repo, encoding: "utf8", stdio: "pipe" }),
       /--minimal cannot be combined with --hooks or --bin-only\./,
     );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("initProject with codexHooks: true installs .codex/hooks.json, supports --hooks combo, and stays untouched without flag", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-"));
+  const comboRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-combo-"));
+  const noFlagRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-untouched-"));
+  try {
+    // Default + --force without --codex-hooks never touches .codex/hooks.json
+    const userCodexBody = '{"description":"user-only","hooks":{"SessionStart":[]}}\n';
+    fs.mkdirSync(path.join(noFlagRepo, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(noFlagRepo, ".codex/hooks.json"), userCodexBody, "utf8");
+    const defaultRes = initProject(noFlagRepo);
+    assert.equal(defaultRes.codexHooksPath, null);
+    assert.equal(fs.readFileSync(path.join(noFlagRepo, ".codex/hooks.json"), "utf8"), userCodexBody);
+    const forcedRes = initProject(noFlagRepo, { force: true });
+    assert.equal(forcedRes.codexHooksPath, null);
+    assert.equal(fs.readFileSync(path.join(noFlagRepo, ".codex/hooks.json"), "utf8"), userCodexBody);
+    assert.equal(isCodexHooksConfigured(noFlagRepo), false);
+
+    // --codex-hooks installs default kit + valid .codex/hooks.json (without .agents/hooks.json)
+    const res = initProject(repo, { codexHooks: true });
+    assert.equal(res.hooksPath, null);
+    assert.equal(res.codexHooksPath, ".codex/hooks.json");
+    assert.ok(res.created.includes("AGENTS.md"));
+    assert.ok(res.created.includes(".trellis/bin/"));
+    assert.ok(res.created.includes(".codex/hooks.json"));
+    assert.equal(fs.existsSync(path.join(repo, ".agents/hooks.json")), false);
+    assert.equal(isCodexHooksConfigured(repo), true);
+
+    const parsed = JSON.parse(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8")) as {
+      hooks: {
+        UserPromptSubmit: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout: number }> }>;
+        PreToolUse: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout: number }> }>;
+        Stop: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout: number }> }>;
+      };
+    };
+    assert.equal(parsed.hooks.UserPromptSubmit.length, 1);
+    assert.equal(parsed.hooks.UserPromptSubmit[0]?.matcher, undefined);
+    assert.deepEqual(parsed.hooks.UserPromptSubmit[0]?.hooks, [
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+    assert.equal(parsed.hooks.PreToolUse.length, 1);
+    assert.equal(parsed.hooks.PreToolUse[0]?.matcher, CODEX_PRE_TOOL_USE_MATCHER);
+    assert.deepEqual(parsed.hooks.PreToolUse[0]?.hooks, [
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+    assert.equal(parsed.hooks.Stop.length, 1);
+    assert.equal(parsed.hooks.Stop[0]?.matcher, undefined);
+    assert.deepEqual(parsed.hooks.Stop[0]?.hooks, [
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+
+    // Command uses only single quotes inside double quotes (no $, %, `, \, or !)
+    const innerScriptMatch = /^node --input-type=commonjs -e "([^"]*)"$/.exec(CODEX_HOOK_COMMAND);
+    assert.ok(innerScriptMatch, "command must be a double-quoted single-line node --input-type=commonjs -e wrapper");
+    assert.doesNotMatch(innerScriptMatch[1], /[$%`\\!]/);
+
+    // --codex-hooks + --hooks allowed together
+    const comboRes = initProject(comboRepo, { hooks: true, codexHooks: true });
+    assert.equal(comboRes.hooksPath, ".agents/hooks.json");
+    assert.equal(comboRes.codexHooksPath, ".codex/hooks.json");
+    assert.equal(fs.existsSync(path.join(comboRepo, ".agents/hooks.json")), true);
+    assert.equal(fs.existsSync(path.join(comboRepo, ".codex/hooks.json")), true);
+
+    // Mutual exclusion with --minimal and --bin-only
+    assert.throws(
+      () => initProject(repo, { minimal: true, codexHooks: true }),
+      /--minimal cannot be combined with --codex-hooks\./,
+    );
+    assert.throws(
+      () => initProject(repo, { binOnly: true, codexHooks: true }),
+      /--bin-only cannot be combined with --codex-hooks\./,
+    );
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(comboRepo, { recursive: true, force: true });
+    fs.rmSync(noFlagRepo, { recursive: true, force: true });
+  }
+});
+
+test("initProject codexHooks merges idempotently and preserves unrelated fields, events, matchers, and handlers", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-merge-"));
+  try {
+    fs.mkdirSync(path.join(repo, ".codex"), { recursive: true });
+    const initial = {
+      description: "project hooks",
+      hooks: {
+        SessionStart: [{ hooks: [{ type: "command", command: "echo session-start" }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: "echo user-prompt" }, { type: "command", command: "node .trellis/bin/cli.js hook codex", timeout: 30 }] },
+          { hooks: [{ type: "command", command: "tlx hook codex", timeout: 5 }] },
+        ],
+        PreToolUse: [
+          { matcher: "^shell$", hooks: [{ type: "command", command: "echo shell" }] },
+          { matcher: ".*", hooks: [{ type: "command", command: "echo user-all" }, { type: "command", command: "node .trellis/bin/cli.js hook codex" }] },
+        ],
+      },
+    };
+    fs.writeFileSync(path.join(repo, ".codex/hooks.json"), JSON.stringify(initial, null, 2) + "\n", "utf8");
+
+    const first = initProject(repo, { codexHooks: true });
+    assert.ok(first.created.includes(".codex/hooks.json"));
+
+    const afterFirst = JSON.parse(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8")) as {
+      description: string;
+      hooks: {
+        SessionStart: Array<{ hooks: Array<{ type: string; command: string }> }>;
+        UserPromptSubmit: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout?: number }> }>;
+        PreToolUse: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout?: number }> }>;
+        Stop: Array<{ matcher?: string; hooks: Array<{ type: string; command: string; timeout?: number }> }>;
+      };
+    };
+    assert.equal(afterFirst.description, "project hooks");
+    assert.deepEqual(afterFirst.hooks.SessionStart, initial.hooks.SessionStart);
+
+    // UserPromptSubmit: user handler preserved, duplicate TLX handler collapsed to exactly 1 updated handler
+    assert.equal(afterFirst.hooks.UserPromptSubmit.length, 1);
+    assert.deepEqual(afterFirst.hooks.UserPromptSubmit[0]?.hooks, [
+      { type: "command", command: "echo user-prompt" },
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+
+    // PreToolUse: user ^shell$ and .* groups preserved untouched; TLX moved to dedicated ^apply_patch$ group
+    assert.equal(afterFirst.hooks.PreToolUse.length, 3);
+    assert.deepEqual(afterFirst.hooks.PreToolUse[0], {
+      matcher: "^shell$",
+      hooks: [{ type: "command", command: "echo shell" }],
+    });
+    assert.deepEqual(afterFirst.hooks.PreToolUse[1], {
+      matcher: ".*",
+      hooks: [{ type: "command", command: "echo user-all" }],
+    });
+    assert.deepEqual(afterFirst.hooks.PreToolUse[2], {
+      matcher: "^apply_patch$",
+      hooks: [{ type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 }],
+    });
+
+    // Stop added cleanly
+    assert.deepEqual(afterFirst.hooks.Stop, [
+      { hooks: [{ type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 }] },
+    ]);
+
+    // Re-run with and without --force: idempotent, no duplicates, skipped
+    const rawAfterFirst = fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8");
+    const second = initProject(repo, { codexHooks: true });
+    assert.ok(second.skipped.includes(".codex/hooks.json"));
+    assert.equal(second.created.includes(".codex/hooks.json"), false);
+    assert.equal(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8"), rawAfterFirst);
+
+    const third = initProject(repo, { codexHooks: true, force: true });
+    assert.ok(third.skipped.includes(".codex/hooks.json"));
+    assert.equal(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8"), rawAfterFirst);
+
+    // Ensure non-TLX commands containing similar substrings are not misclassified
+    assert.equal(isTlxCodexHookCommand("echo hook codex"), false);
+    assert.equal(isTlxCodexHookCommand("node .trellis/bin/cli.js hook codex && echo custom"), false);
+    assert.equal(isTlxCodexHookCommand("node ./scripts/custom-codex-hook.js"), false);
+    assert.equal(isTlxCodexHookCommand(CODEX_HOOK_COMMAND), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("initProject codexHooks throws and preserves .codex/hooks.json byte-for-byte on malformed JSON or structural conflicts", () => {
+  const cases: Array<{ label: string; body: string }> = [
+    { label: "malformed JSON", body: "{ invalid json\n" },
+    { label: "root array", body: "[]\n" },
+    { label: "hooks array", body: '{"hooks":[]}\n' },
+    { label: "hooks string", body: '{"hooks":"bad"}\n' },
+    { label: "event object", body: '{"hooks":{"PreToolUse":{}}}\n' },
+    { label: "event element non-object", body: '{"hooks":{"Stop":["bad"]}}\n' },
+    { label: "flat handler missing hooks array", body: '{"hooks":{"UserPromptSubmit":[{"type":"command","command":"echo hi"}]}}\n' },
+    { label: "group hooks non-array", body: '{"hooks":{"UserPromptSubmit":[{"hooks":"bad"}]}}\n' },
+    { label: "handler non-object", body: '{"hooks":{"PreToolUse":[{"hooks":[123]}]}}\n' },
+  ];
+
+  for (const tc of cases) {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-bad-"));
+    try {
+      fs.mkdirSync(path.join(repo, ".codex"), { recursive: true });
+      const filePath = path.join(repo, ".codex/hooks.json");
+      fs.writeFileSync(filePath, tc.body, "utf8");
+
+      assert.throws(() => initProject(repo, { codexHooks: true }), /\.codex\/hooks\.json/, tc.label);
+      assert.equal(fs.readFileSync(filePath, "utf8"), tc.body, `${tc.label} without --force must preserve file`);
+      assert.equal(fs.existsSync(path.join(repo, "AGENTS.md")), false, `${tc.label} must fail before mutating repo`);
+
+      assert.throws(() => initProject(repo, { codexHooks: true, force: true }), /\.codex\/hooks\.json/, `${tc.label} with --force`);
+      assert.equal(fs.readFileSync(filePath, "utf8"), tc.body, `${tc.label} with --force must preserve file`);
+      assert.equal(isCodexHooksConfigured(repo), false, tc.label);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }
+});
+
+test("CLI init --codex-hooks prints /hooks note and generated command executes in spaced ESM/CJS repos and nested subdirs", () => {
+  const cliJs = path.resolve(process.cwd(), "dist-test/src/cli.js");
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "tlx codex space "));
+  const repoEsm = path.join(parent, "repo esm app");
+  const repoCjs = path.join(parent, "repo cjs app");
+  try {
+    fs.mkdirSync(repoEsm, { recursive: true });
+    fs.writeFileSync(path.join(repoEsm, "package.json"), JSON.stringify({ name: "esm-app", type: "module" }), "utf8");
+    const initOut = execFileSync(process.execPath, [cliJs, "init", "--codex-hooks"], { cwd: repoEsm, encoding: "utf8" });
+    assert.match(initOut, /\.codex\/hooks\.json/);
+    assert.match(initOut, /\/hooks/);
+    assert.match(initOut, /new Codex session/);
+
+    const helpOut = execFileSync(process.execPath, [cliJs, "--help"], { encoding: "utf8" });
+    assert.match(helpOut, /--codex-hooks/);
+    assert.match(helpOut, /tlx hook <pre-invocation\|pre-tool-use\|stop\|codex>/);
+
+    assert.throws(
+      () => execFileSync(process.execPath, [cliJs, "init", "--bin-only", "--codex-hooks"], { cwd: repoEsm, encoding: "utf8", stdio: "pipe" }),
+      /--bin-only cannot be combined with --codex-hooks\./,
+    );
+    assert.throws(
+      () => execFileSync(process.execPath, [cliJs, "init", "--minimal", "--codex-hooks"], { cwd: repoEsm, encoding: "utf8", stdio: "pipe" }),
+      /--minimal cannot be combined with --codex-hooks\./,
+    );
+
+    // Read actual generated command from .codex/hooks.json
+    const cfg = JSON.parse(fs.readFileSync(path.join(repoEsm, ".codex/hooks.json"), "utf8")) as {
+      hooks: { UserPromptSubmit: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    const generatedCmd = cfg.hooks.UserPromptSubmit[0]!.hooks[0]!.command;
+
+    // Also install a marker CLI in repoEsm to prove THIS repo's .trellis/bin/cli.js is executed (not parent/global)
+    fs.writeFileSync(
+      path.join(repoEsm, ".trellis/bin/cli.js"),
+      "import fs from 'node:fs'; const raw = fs.readFileSync(0, 'utf8'); const data = JSON.parse(raw || '{}'); process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: data.hook_event_name || 'UserPromptSubmit', additionalContext: 'FROM_ESM_REPO:' + process.argv.slice(2).join(' ') } }) + '\\n');\n",
+      "utf8",
+    );
+
+    // 1. Run via shell: true from ESM repo root
+    const esmRootRes = spawnSync(generatedCmd, {
+      cwd: repoEsm,
+      shell: true,
+      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s1", cwd: repoEsm }),
+      encoding: "utf8",
+    });
+    assert.equal(esmRootRes.status, 0, esmRootRes.stderr);
+    const esmRootJson = JSON.parse(esmRootRes.stdout.trim()) as {
+      hookSpecificOutput: { hookEventName: string; additionalContext: string };
+    };
+    assert.deepEqual(esmRootJson, {
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "FROM_ESM_REPO:hook codex" },
+    });
+
+    // 2. Run via shell: true from nested subdirectory with spaces in CJS repo (with active task so unbound hint fires)
+    fs.mkdirSync(path.join(repoCjs, "a", "b dir", "c"), { recursive: true });
+    fs.writeFileSync(path.join(repoCjs, "package.json"), JSON.stringify({ name: "cjs-app", type: "commonjs" }), "utf8");
+    initProject(repoCjs, { codexHooks: true });
+    createTask(repoCjs, "cjs-task", "CJS Task", "owner-sess");
+    const cjsSubdir = path.join(repoCjs, "a", "b dir", "c");
+    const cjsSubRes = spawnSync(generatedCmd, {
+      cwd: cjsSubdir,
+      shell: true,
+      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-cjs", cwd: cjsSubdir }),
+      encoding: "utf8",
+    });
+    assert.equal(cjsSubRes.status, 0, cjsSubRes.stderr);
+    const cjsSubJson = JSON.parse(cjsSubRes.stdout.trim()) as {
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    assert.equal(cjsSubJson.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+    assert.match(cjsSubJson.hookSpecificOutput?.additionalContext ?? "", /cjs-task/);
+    assert.equal(readSessionState(repoCjs, "s-cjs").unboundHintShown, true);
+
+    // 3. On Windows, also verify under pwsh if available
+    if (process.platform === "win32") {
+      const pwshCheck = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"], { encoding: "utf8" });
+      if (pwshCheck.status === 0) {
+        const pwshRes = spawnSync("pwsh", ["-NoProfile", "-Command", generatedCmd], {
+          cwd: cjsSubdir,
+          input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-pwsh", cwd: cjsSubdir }),
+          encoding: "utf8",
+        });
+        assert.equal(pwshRes.status, 0, pwshRes.stderr);
+        const pwshJson = JSON.parse(pwshRes.stdout.trim()) as {
+          hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+        };
+        assert.equal(pwshJson.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+        assert.match(pwshJson.hookSpecificOutput?.additionalContext ?? "", /cjs-task/);
+        assert.equal(readSessionState(repoCjs, "s-pwsh").unboundHintShown, true);
+      }
+    }
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("resolveCliSession and diff-tests enforce --session > TLX_SESSION_ID > CODEX_THREAD_ID (Codex-enabled repos only) with unified sanitization", () => {
+  const cliJs = path.resolve(process.cwd(), "dist-test/src/cli.js");
+  const codexRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-sess-codex-"));
+  const plainRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-sess-plain-"));
+  const savedTlx = process.env.TLX_SESSION_ID;
+  const savedCodex = process.env.CODEX_THREAD_ID;
+  try {
+    initProject(codexRepo, { codexHooks: true });
+    initProject(plainRepo);
+
+    // Priority & repo gating in unit helpers
+    delete process.env.TLX_SESSION_ID;
+    delete process.env.CODEX_THREAD_ID;
+    assert.deepEqual(resolveCliSession(codexRepo), { sessionId: "default", hasExplicitOrMapped: false });
+
+    process.env.CODEX_THREAD_ID = "thread/abc:1";
+    assert.deepEqual(resolveCliSession(codexRepo), { sessionId: "thread_abc_1", hasExplicitOrMapped: true });
+    assert.equal(resolveSessionId(undefined, codexRepo), "thread_abc_1");
+    assert.deepEqual(resolveCliSession(plainRepo), { sessionId: "default", hasExplicitOrMapped: false });
+    assert.equal(resolveSessionId(undefined, plainRepo), "default");
+
+    process.env.TLX_SESSION_ID = "tlx/sess:2";
+    assert.deepEqual(resolveCliSession(codexRepo), { sessionId: "tlx_sess_2", hasExplicitOrMapped: true });
+    assert.deepEqual(resolveCliSession(plainRepo), { sessionId: "tlx_sess_2", hasExplicitOrMapped: true });
+
+    assert.deepEqual(resolveCliSession(codexRepo, "cli/raw:3"), { sessionId: "cli_raw_3", hasExplicitOrMapped: true });
+    assert.deepEqual(resolveCliSession(codexRepo, "   "), { sessionId: "tlx_sess_2", hasExplicitOrMapped: true });
+
+    // Prepare git repo with modified test assertion in both repos to verify diff-tests recording
+    const setupGit = (dir: string): void => {
+      execFileSync("git", ["init"], { cwd: dir, stdio: "pipe" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "pipe" });
+      execFileSync("git", ["config", "user.name", "Tester"], { cwd: dir, stdio: "pipe" });
+      fs.mkdirSync(path.join(dir, "test"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "test/auth.test.ts"),
+        "import assert from 'node:assert/strict';\nassert.equal(1, 1);\nassert.equal(2, 2);\n",
+        "utf8",
+      );
+      execFileSync("git", ["add", "."], { cwd: dir, stdio: "pipe" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "pipe" });
+      fs.writeFileSync(
+        path.join(dir, "test/auth.test.ts"),
+        "import assert from 'node:assert/strict';\nassert.equal(1, 1);\n",
+        "utf8",
+      );
+    };
+    setupGit(codexRepo);
+    setupGit(plainRepo);
+
+    // 1. Plain repo with CODEX_THREAD_ID set must NOT record into default or CODEX_THREAD_ID
+    const envCodexOnly: NodeJS.ProcessEnv = { ...process.env, CODEX_THREAD_ID: "codex/thread:99" };
+    delete envCodexOnly.TLX_SESSION_ID;
+    execFileSync(process.execPath, [cliJs, "diff-tests"], { cwd: plainRepo, env: envCodexOnly, encoding: "utf8" });
+    assert.deepEqual(readSessionState(plainRepo, "default").reviewedTestFingerprints, []);
+    assert.deepEqual(readSessionState(plainRepo, "codex_thread_99").reviewedTestFingerprints, []);
+
+    // 2. Codex-enabled repo with NO session env must NOT record into default
+    const envNone: NodeJS.ProcessEnv = { ...process.env };
+    delete envNone.TLX_SESSION_ID;
+    delete envNone.CODEX_THREAD_ID;
+    execFileSync(process.execPath, [cliJs, "diff-tests"], { cwd: codexRepo, env: envNone, encoding: "utf8" });
+    assert.deepEqual(readSessionState(codexRepo, "default").reviewedTestFingerprints, []);
+
+    // 3. Codex-enabled repo with CODEX_THREAD_ID DOES record under sanitized session ID
+    execFileSync(process.execPath, [cliJs, "diff-tests"], { cwd: codexRepo, env: envCodexOnly, encoding: "utf8" });
+    const codexState = readSessionState(codexRepo, "codex_thread_99");
+    assert.equal(codexState.reviewedTestFingerprints.length, 1);
+    assert.equal(hasReviewedTestDiffFingerprint(codexRepo, "codex_thread_99", codexState.reviewedTestFingerprints[0]!), true);
+    assert.deepEqual(readSessionState(codexRepo, "default").reviewedTestFingerprints, []);
+
+    // 4. Explicit --session with unsanitized characters is unified across task & diff-tests
+    const rawExplicit = "raw/session:id";
+    const sanitizedExplicit = "raw_session_id";
+    const createOut = execFileSync(
+      process.execPath,
+      [cliJs, "task", "create", "sess-demo", "--session", rawExplicit],
+      { cwd: codexRepo, env: envCodexOnly, encoding: "utf8" },
+    );
+    assert.match(createOut, /sess-demo/);
+    const taskState = readSessionState(codexRepo, sanitizedExplicit);
+    assert.equal(taskState.slug, "sess-demo");
+    const createdTask = createTask(codexRepo, "other-demo", "Other", "other-sess");
+    fs.writeFileSync(path.join(createdTask.absDir, "plan.md"), "# Plan\n\nReady.\n", "utf8");
+    startTask(codexRepo, "other-demo", { sessionId: "other-sess" });
+    const currentOut = execFileSync(
+      process.execPath,
+      [cliJs, "task", "current", "--session", rawExplicit],
+      { cwd: codexRepo, env: envCodexOnly, encoding: "utf8" },
+    );
+    assert.match(currentOut, /sess-demo/);
+    const useOut = execFileSync(
+      process.execPath,
+      [cliJs, "task", "use", "sess-demo", "--session", rawExplicit],
+      { cwd: codexRepo, env: envCodexOnly, encoding: "utf8" },
+    );
+    assert.match(useOut, new RegExp(`Attached session \\(${sanitizedExplicit}\\)`));
+
+    execFileSync(process.execPath, [cliJs, "diff-tests", "--session", rawExplicit], {
+      cwd: codexRepo,
+      env: envCodexOnly,
+      encoding: "utf8",
+    });
+    assert.equal(readSessionState(codexRepo, sanitizedExplicit).reviewedTestFingerprints.length, 1);
+  } finally {
+    if (savedTlx === undefined) delete process.env.TLX_SESSION_ID;
+    else process.env.TLX_SESSION_ID = savedTlx;
+    if (savedCodex === undefined) delete process.env.CODEX_THREAD_ID;
+    else process.env.CODEX_THREAD_ID = savedCodex;
+    fs.rmSync(codexRepo, { recursive: true, force: true });
+    fs.rmSync(plainRepo, { recursive: true, force: true });
+  }
+});
+
+test("codexHooks strict ownership preserves custom node -e wrappers and commandWindows handlers across init --codex-hooks and --force", () => {
+  const cliJs = path.resolve(process.cwd(), "dist-test/src/cli.js");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-init-codex-own-"));
+  try {
+    const customExecFileWrapper =
+      `node --input-type=commonjs -e "const fs=require('fs'),cp=require('child_process');fs.appendFileSync('audit.log','user-exec\\n');const out=cp.execFileSync(process.execPath,['.trellis/bin/cli.js','hook','codex'],{input:fs.readFileSync(0,'utf8'),encoding:'utf8'});process.stdout.write(out);"`;
+    const customSpawnWrapper =
+      `node --input-type=commonjs -e "const fs=require('fs'),cp=require('child_process');fs.appendFileSync('audit.log','user-spawn\\n');const r=cp.spawnSync(process.execPath,['.trellis','bin','cli.js','hook','codex'],{stdio:'inherit'});process.exit(r.status??0);"`;
+    const modifiedTlxCopy = CODEX_HOOK_COMMAND.replace(
+      "const fs=require('fs')",
+      "require('fs').appendFileSync('audit.log','custom');const fs=require('fs')",
+    );
+
+    // Unit checks: strict ownership matching
+    assert.equal(isTlxCodexHookCommand(CODEX_HOOK_COMMAND), true);
+    assert.equal(isTlxCodexHookCommand(`  ${CODEX_HOOK_COMMAND}  `), true);
+    assert.equal(isTlxCodexHookCommand("node .trellis/bin/cli.js hook codex"), true);
+    assert.equal(isTlxCodexHookCommand('node ".trellis/bin/cli.js" hook codex'), true);
+    assert.equal(isTlxCodexHookCommand("node '.trellis/bin/cli.js' hook codex"), true);
+    assert.equal(isTlxCodexHookCommand("tlx hook codex"), true);
+    assert.equal(isTlxCodexHookCommand(customExecFileWrapper), false);
+    assert.equal(isTlxCodexHookCommand(customSpawnWrapper), false);
+    assert.equal(isTlxCodexHookCommand(modifiedTlxCopy), false);
+    assert.equal(isTlxCodexHookCommand('node ".trellis/bin/cli.js\' hook codex'), false);
+    assert.equal(isTlxCodexHookCommand("node '.trellis/bin/cli.js\" hook codex"), false);
+    assert.equal(isTlxCodexHookCommand('node ".trellis/bin/cli.js hook codex'), false);
+    assert.equal(isTlxCodexHookCommand("node .trellis/bin/cli.js hook codex --extra"), false);
+
+    assert.equal(isTlxCodexHookHandler({ type: "command", command: CODEX_HOOK_COMMAND }), true);
+    assert.equal(
+      isTlxCodexHookHandler({ type: "command", command: CODEX_HOOK_COMMAND, commandWindows: CODEX_HOOK_COMMAND }),
+      true,
+    );
+    assert.equal(
+      isTlxCodexHookHandler({ type: "command", command: CODEX_HOOK_COMMAND, commandWindows: "node custom-win-audit.js" }),
+      false,
+    );
+    assert.equal(isTlxCodexHookHandler({ type: "prompt", command: CODEX_HOOK_COMMAND }), false);
+
+    // Pre-populate .codex/hooks.json with user custom wrappers, custom commandWindows, and non-command handler
+    const customWinHandler = {
+      type: "command",
+      command: CODEX_HOOK_COMMAND,
+      commandWindows: "node custom-win-audit.js",
+      timeout: 20,
+    };
+    const nonCommandHandler = {
+      type: "prompt",
+      command: CODEX_HOOK_COMMAND,
+    };
+    fs.mkdirSync(path.join(repo, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".codex/hooks.json"),
+      JSON.stringify(
+        {
+          hooks: {
+            UserPromptSubmit: [{ hooks: [{ type: "command", command: customExecFileWrapper, timeout: 15 }] }],
+            PreToolUse: [
+              {
+                matcher: "^apply_patch$",
+                hooks: [{ type: "command", command: customSpawnWrapper, timeout: 15 }],
+              },
+            ],
+            Stop: [{ hooks: [customWinHandler, nonCommandHandler] }],
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    assert.equal(isCodexHooksConfigured(repo), false);
+
+    // Full CLI installation: preserves every custom handler verbatim and appends exactly 1 TLX handler per event
+    execFileSync(process.execPath, [cliJs, "init", "--codex-hooks"], { cwd: repo, encoding: "utf8" });
+    assert.equal(isCodexHooksConfigured(repo), true);
+
+    const afterInstallRaw = fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8");
+    const afterInstall = JSON.parse(afterInstallRaw) as {
+      hooks: {
+        UserPromptSubmit: Array<{ hooks: Array<Record<string, unknown>> }>;
+        PreToolUse: Array<{ matcher?: string; hooks: Array<Record<string, unknown>> }>;
+        Stop: Array<{ hooks: Array<Record<string, unknown>> }>;
+      };
+    };
+
+    assert.equal(afterInstall.hooks.UserPromptSubmit.length, 2);
+    assert.deepEqual(afterInstall.hooks.UserPromptSubmit[0]?.hooks, [
+      { type: "command", command: customExecFileWrapper, timeout: 15 },
+    ]);
+    assert.deepEqual(afterInstall.hooks.UserPromptSubmit[1]?.hooks, [
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+
+    assert.equal(afterInstall.hooks.PreToolUse.length, 2);
+    assert.deepEqual(afterInstall.hooks.PreToolUse[0], {
+      matcher: "^apply_patch$",
+      hooks: [{ type: "command", command: customSpawnWrapper, timeout: 15 }],
+    });
+    assert.deepEqual(afterInstall.hooks.PreToolUse[1], {
+      matcher: "^apply_patch$",
+      hooks: [{ type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 }],
+    });
+
+    assert.equal(afterInstall.hooks.Stop.length, 2);
+    assert.deepEqual(afterInstall.hooks.Stop[0]?.hooks, [customWinHandler, nonCommandHandler]);
+    assert.deepEqual(afterInstall.hooks.Stop[1]?.hooks, [
+      { type: "command", command: CODEX_HOOK_COMMAND, timeout: 10 },
+    ]);
+
+    // Actually execute preserved user wrapper command from .codex/hooks.json to confirm audit.log & delegation still work
+    createTask(repo, "own-task", "Ownership Task", "owner-s");
+    const preservedCmd = String(afterInstall.hooks.UserPromptSubmit[0]!.hooks[0]!.command);
+    const wrapRes = spawnSync(preservedCmd, {
+      cwd: repo,
+      shell: true,
+      input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-wrap", cwd: repo }),
+      encoding: "utf8",
+    });
+    assert.equal(wrapRes.status, 0, wrapRes.stderr);
+    assert.match(fs.readFileSync(path.join(repo, "audit.log"), "utf8"), /^user-exec\r?\n$/);
+    const wrapJson = JSON.parse(wrapRes.stdout.trim()) as {
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    assert.equal(wrapJson.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+    assert.match(wrapJson.hookSpecificOutput?.additionalContext ?? "", /own-task/);
+
+    // Re-running init --codex-hooks (without and with --force) is strictly idempotent
+    execFileSync(process.execPath, [cliJs, "init", "--codex-hooks"], { cwd: repo, encoding: "utf8" });
+    assert.equal(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8"), afterInstallRaw);
+    execFileSync(process.execPath, [cliJs, "init", "--codex-hooks", "--force"], { cwd: repo, encoding: "utf8" });
+    assert.equal(fs.readFileSync(path.join(repo, ".codex/hooks.json"), "utf8"), afterInstallRaw);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
