@@ -4,6 +4,12 @@ import { isTestFilePath } from "./diff-tests.js";
 import { getHeadCommit, isGitRepo } from "./git.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 import {
+  assertPlanTurnReadyForStart,
+  generateTaskInstanceId,
+  hasUntouchedPlanPlaceholder,
+  PLAN_PLACEHOLDER_MARKER,
+} from "./plan-turn.js";
+import {
   bindSessionToTask,
   readSessionState,
   resetSessionsForArchivedTask,
@@ -26,6 +32,7 @@ export interface TaskRecord {
   owner?: string;
   status: TaskStatus;
   createdAt: string;
+  instanceId?: string;
   baseCommit?: string | null;
   startedAt?: string;
   archivedAt?: string;
@@ -49,7 +56,7 @@ export class AmbiguousTaskError extends Error {
   }
 }
 
-export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
+export { PLAN_PLACEHOLDER_MARKER };
 export const MAX_SLICE_FILES = 12;
 export const MAX_SLICE_TREE_ENTRIES = 12;
 
@@ -224,6 +231,7 @@ export function createTask(
     owner: effectiveOwner,
     status: "planning",
     createdAt: new Date().toISOString(),
+    instanceId: generateTaskInstanceId(),
     baseCommit,
   };
 
@@ -260,30 +268,7 @@ export function useTask(
 export function isPlanPlaceholderUntouched(taskAbsDir: string): boolean {
   const planPath = path.join(taskAbsDir, "plan.md");
   if (!fs.existsSync(planPath)) return true;
-  const lines = fs.readFileSync(planPath, "utf8").split(/\r?\n/);
-  let fenceChar: string | null = null;
-  let fenceLen = 0;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!fenceChar) {
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-        continue;
-      }
-      if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
-        fenceChar = null;
-        fenceLen = 0;
-        continue;
-      }
-    }
-    if (!fenceChar && trimmed === PLAN_PLACEHOLDER_MARKER) {
-      return true;
-    }
-  }
-  return false;
+  return hasUntouchedPlanPlaceholder(fs.readFileSync(planPath, "utf8"));
 }
 
 const SKIP_SECTION_HEADING_RE =
@@ -445,7 +430,7 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
 export function startTask(
   repoRoot: string,
   slugOrDir?: string,
-  options: { sessionId?: string; owner?: string; large?: boolean } = {},
+  options: { sessionId?: string; bridgedSessionId?: string; owner?: string; large?: boolean } = {},
 ): ActiveTaskEntry {
   const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId, options.owner);
   if (!found) {
@@ -475,6 +460,10 @@ export function startTask(
           `or rerun \`${cli} task start ${found.record.slug} --large\` if the user explicitly approved a large slice.`,
       );
     }
+  }
+
+  if (found.record.status === "planning" && options.bridgedSessionId) {
+    assertPlanTurnReadyForStart(repoRoot, options.bridgedSessionId, found);
   }
 
   found.record.status = "building";

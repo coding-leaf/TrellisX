@@ -96,10 +96,13 @@ test("default initProject creates cross-host self-contained kit without .agents/
       "utf8",
     );
 
+    const standaloneEnv = { ...process.env };
+    delete standaloneEnv.TLX_SESSION_ID;
+    delete standaloneEnv.CODEX_THREAD_ID;
     const startOut = execFileSync(
       process.execPath,
       [".trellis/bin/cli.js", "task", "start", "demo-task"],
-      { cwd: repo, encoding: "utf8" },
+      { cwd: repo, env: standaloneEnv, encoding: "utf8" },
     );
     assert.match(
       startOut,

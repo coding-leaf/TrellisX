@@ -7,7 +7,7 @@ import { parseFlags } from "./core/flags.js";
 import { getGitRepoRoot, isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot, REPO_CLI_CMD, repoCliCommand } from "./core/paths.js";
-import { resolveCliSession } from "./core/session.js";
+import { resolveBridgedAgySessionId, resolveCliSession } from "./core/session.js";
 import { ackSpecs, checkSpecs, matchSpecs } from "./core/spec.js";
 import {
   archiveTask,
@@ -323,6 +323,7 @@ function main(): void {
     if (sub === "start") {
       const started = startTask(repoRoot, positional[0], {
         sessionId,
+        bridgedSessionId: resolveBridgedAgySessionId() ?? undefined,
         owner: explicitUser,
         large: Boolean(flags.large),
       });

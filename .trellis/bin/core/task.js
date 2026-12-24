@@ -3,6 +3,7 @@ import path from "node:path";
 import { isTestFilePath } from "./diff-tests.js";
 import { getHeadCommit, isGitRepo } from "./git.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
+import { assertPlanTurnReadyForStart, generateTaskInstanceId, hasUntouchedPlanPlaceholder, PLAN_PLACEHOLDER_MARKER, } from "./plan-turn.js";
 import { bindSessionToTask, readSessionState, resetSessionsForArchivedTask, resolveSessionId, sessionFilePath, writeSessionState, } from "./session.js";
 import { renderPlanTemplate } from "../templates/content.js";
 import { resolveUser } from "./user.js";
@@ -13,7 +14,7 @@ export class AmbiguousTaskError extends Error {
         this.name = "AmbiguousTaskError";
     }
 }
-export const PLAN_PLACEHOLDER_MARKER = "<!-- tlx:template-placeholder -->";
+export { PLAN_PLACEHOLDER_MARKER };
 export const MAX_SLICE_FILES = 12;
 export const MAX_SLICE_TREE_ENTRIES = 12;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -150,6 +151,7 @@ export function createTask(repoRoot, rawSlug, title, sessionId, owner) {
         owner: effectiveOwner,
         status: "planning",
         createdAt: new Date().toISOString(),
+        instanceId: generateTaskInstanceId(),
         baseCommit,
     };
     writeJsonAtomic(path.join(absDir, "task.json"), record);
@@ -173,30 +175,7 @@ export function isPlanPlaceholderUntouched(taskAbsDir) {
     const planPath = path.join(taskAbsDir, "plan.md");
     if (!fs.existsSync(planPath))
         return true;
-    const lines = fs.readFileSync(planPath, "utf8").split(/\r?\n/);
-    let fenceChar = null;
-    let fenceLen = 0;
-    for (const line of lines) {
-        const trimmed = line.trim();
-        const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
-        if (fenceMatch) {
-            const marker = fenceMatch[1];
-            if (!fenceChar) {
-                fenceChar = marker[0];
-                fenceLen = marker.length;
-                continue;
-            }
-            if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed === marker) {
-                fenceChar = null;
-                fenceLen = 0;
-                continue;
-            }
-        }
-        if (!fenceChar && trimmed === PLAN_PLACEHOLDER_MARKER) {
-            return true;
-        }
-    }
-    return false;
+    return hasUntouchedPlanPlaceholder(fs.readFileSync(planPath, "utf8"));
 }
 const SKIP_SECTION_HEADING_RE = /不动区|风险|决策与(?:理由|取舍)|已确认决策|^决策(?:$|[\s:：—–\-（(]|记录|说明|背景|取舍)|关联\s*Spec|后续切片|留待后续|暂不做|out\s+of\s+scope|deferred|non-goals|^decisions?\b/i;
 const SKIP_DEFERRED_LINE_RE = /^\s*(?:[-*+]|\d+\.)\s*(?:\*\*)?(?:留待后续|后续切片|暂不做|本片不做|决策与(?:理由|取舍)|已确认决策|(?:deferred|out\s+of\s+scope|confirmed\s+decisions?|decisions?\s*(?:&|and)\s*rationale)\b)/i;
@@ -366,6 +345,9 @@ export function startTask(repoRoot, slugOrDir, options = {}) {
                 `Split into smaller independently verifiable slices (keep this plan to Slice 1), ` +
                 `or rerun \`${cli} task start ${found.record.slug} --large\` if the user explicitly approved a large slice.`);
         }
+    }
+    if (found.record.status === "planning" && options.bridgedSessionId) {
+        assertPlanTurnReadyForStart(repoRoot, options.bridgedSessionId, found);
     }
     found.record.status = "building";
     if (!found.record.startedAt) {

@@ -24,6 +24,13 @@ export function resolveCliSession(repoRoot, explicit) {
 export function resolveSessionId(explicit, repoRoot) {
     return resolveCliSession(repoRoot, explicit).sessionId;
 }
+export function resolveBridgedAgySessionId() {
+    const tlxEnvRaw = trimNonEmpty(process.env.TLX_SESSION_ID);
+    if (!tlxEnvRaw)
+        return null;
+    const sid = sanitizeSessionId(tlxEnvRaw);
+    return sid === "default" ? null : sid;
+}
 export function sessionFilePath(repoRoot, sessionId) {
     return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);
 }
@@ -31,6 +38,25 @@ function normalizeFingerprints(raw) {
     if (!Array.isArray(raw))
         return [];
     return raw.filter((v) => typeof v === "string" && v.length > 0).slice(-MAX_FINGERPRINTS);
+}
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+function normalizeTurnPlanSnapshot(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+        return null;
+    const obj = raw;
+    if (typeof obj.taskInstanceId === "string" &&
+        obj.taskInstanceId.trim().length > 0 &&
+        typeof obj.taskRelDir === "string" &&
+        obj.taskRelDir.trim().length > 0 &&
+        typeof obj.planSha256 === "string" &&
+        SHA256_HEX_RE.test(obj.planSha256)) {
+        return {
+            taskInstanceId: obj.taskInstanceId.trim(),
+            taskRelDir: toPosix(obj.taskRelDir.trim()),
+            planSha256: obj.planSha256,
+        };
+    }
+    return null;
 }
 function normalizeSessionState(sid, raw) {
     const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
@@ -43,6 +69,10 @@ function normalizeSessionState(sid, raw) {
         touched: Boolean(obj?.touched),
         stopFingerprints: normalizeFingerprints(obj?.stopFingerprints),
         reviewedTestFingerprints: normalizeFingerprints(obj?.reviewedTestFingerprints),
+        lastUserInputHash: typeof obj?.lastUserInputHash === "string" && SHA256_HEX_RE.test(obj.lastUserInputHash)
+            ? obj.lastUserInputHash
+            : null,
+        turnPlanSnapshot: normalizeTurnPlanSnapshot(obj?.turnPlanSnapshot),
         updatedAt: typeof obj?.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
     };
 }
@@ -126,6 +156,7 @@ export function resetSessionsForArchivedTask(repoRoot, archivedTaskRelDir) {
         sess.slug = null;
         sess.lastInjectedStatusSig = null;
         sess.touched = false;
+        sess.turnPlanSnapshot = null;
         writeSessionState(repoRoot, sess);
     }
 }

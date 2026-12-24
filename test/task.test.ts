@@ -441,10 +441,13 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
     const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
     fs.writeFileSync(path.join(t2.absDir, "plan.md"), manyTreePlan, "utf8");
 
+    const standaloneEnv = { ...process.env };
+    delete standaloneEnv.TLX_SESSION_ID;
+    delete standaloneEnv.CODEX_THREAD_ID;
     const cliOut = execFileSync(
       process.execPath,
       [".trellis/bin/cli.js", "task", "start", "mega-tree", "--large", "--session", "sess-mega-cli"],
-      { cwd: repo, encoding: "utf8" },
+      { cwd: repo, env: standaloneEnv, encoding: "utf8" },
     );
     assert.match(cliOut, /Started task: .*mega-tree \(status: building\)/);
   } finally {
@@ -542,6 +545,47 @@ test("archiveTask backfills readable title from plan.md # Plan heading when --ti
     const idx = fs.readFileSync(path.join(repo, a1.indexRelPath), "utf8");
     assert.match(idx, /\| m0-2-auth-context \| M0\.2 — 极简 JWT \(HS256\) \\\| 即时吊销 \|/);
     assert.match(idx, /\| explicit-slug \| Explicit CLI Title \|/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("startTask enforces turn snapshot only for bridged Antigravity sessions; standalone terminal and Codex stay compatible", () => {
+  const repo = makeTempRepo(false);
+  try {
+    const cliPath = path.resolve(process.cwd(), "dist/cli.js");
+
+    // 1. Standalone terminal (no TLX_SESSION_ID) starts directly without a turn snapshot
+    const tStandalone = createTask(repo, "standalone-start", "Standalone Start", "term-sess");
+    fs.writeFileSync(path.join(tStandalone.absDir, "plan.md"), "# Plan: Standalone\n\n- Edit `src/a.ts`\n", "utf8");
+    const envClean = { ...process.env };
+    delete envClean.TLX_SESSION_ID;
+    delete envClean.CODEX_THREAD_ID;
+    const standaloneOut = execFileSync(process.execPath, [cliPath, "task", "start", "standalone-start"], {
+      cwd: repo,
+      env: envClean,
+      encoding: "utf8",
+    });
+    assert.match(standaloneOut, /Started task: .*standalone-start \(status: building\)/);
+
+    // 2. Codex CLI session (CODEX_THREAD_ID without TLX_SESSION_ID) starts directly without a turn snapshot
+    const tCodex = createTask(repo, "codex-start", "Codex Start", "codex-thread-1");
+    fs.writeFileSync(path.join(tCodex.absDir, "plan.md"), "# Plan: Codex\n\n- Edit `src/b.ts`\n", "utf8");
+    const codexOut = execFileSync(process.execPath, [cliPath, "task", "start", "codex-start"], {
+      cwd: repo,
+      env: { ...envClean, CODEX_THREAD_ID: "codex-thread-1" },
+      encoding: "utf8",
+    });
+    assert.match(codexOut, /Started task: .*codex-start \(status: building\)/);
+
+    // 3. Direct API startTask with bridgedSessionId rejects when snapshot is missing and keeps planning
+    const tBridged = createTask(repo, "bridged-api", "Bridged API", "agy-conv-1");
+    fs.writeFileSync(path.join(tBridged.absDir, "plan.md"), "# Plan: Bridged\n\n- Edit `src/c.ts`\n", "utf8");
+    assert.throws(
+      () => startTask(repo, "bridged-api", { sessionId: "agy-conv-1", bridgedSessionId: "agy-conv-1" }),
+      /Cannot start "bridged-api" in the same turn/,
+    );
+    assert.equal(resolveActiveTask(repo, "bridged-api")?.record.status, "planning");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

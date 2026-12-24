@@ -309,7 +309,7 @@ test("PreToolUse: swarm gate requires building task for non-readonly actions and
       assert.equal(res.decision, "deny");
       assert.match(res.reason || "", /\[tlx swarm gate\]/);
       assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task create <slug>/);
-      assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task start <slug>/);
+      assert.doesNotMatch(res.reason || "", /\btask start\b/);
       assert.match(res.reason || "", /只读调研子代理/);
     }
     assert.equal(readSessionState(repo, "sess-unbound").touched, false);
@@ -335,7 +335,7 @@ test("PreToolUse: swarm gate requires building task for non-readonly actions and
       assert.match(res.reason || "", /\[tlx swarm gate\]/);
       assert.match(res.reason || "", /swarm-slice/);
       assert.match(res.reason || "", new RegExp(`${created.relDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/plan\\.md`));
-      assert.match(res.reason || "", /node \.trellis\/bin\/cli\.js task start swarm-slice/);
+      assert.doesNotMatch(res.reason || "", /\btask start\b/);
     }
     for (const action of ["status", "models", "kill"] as const) {
       assert.equal(toolUse(repo, "sess-swarm", "swarm", { action }).decision, "allow");
@@ -349,7 +349,9 @@ test("PreToolUse: swarm gate requires building task for non-readonly actions and
       ),
     ) as { decision: string; reason?: string };
     assert.equal(hookDenied.decision, "deny");
-    assert.match(hookDenied.reason || "", /task start swarm-slice/);
+    assert.match(hookDenied.reason || "", /\[tlx swarm gate\]/);
+    assert.match(hookDenied.reason || "", /swarm-slice/);
+    assert.doesNotMatch(hookDenied.reason || "", /\btask start\b/);
 
     // 4. Building session: allow all swarm actions; after archive, gate re-engages
     fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan: Swarm Slice\n\nApproved.\n", "utf8");
@@ -612,7 +614,8 @@ test("hooks.json subprocess e2e: commands execute from .agents/ and .agent/ cwd 
       const denyOut = JSON.parse(denyRaw) as { decision: string; reason?: string };
       assert.equal(denyOut.decision, "deny");
       assert.match(denyOut.reason || "", /\[tlx swarm gate\]/);
-      assert.match(denyOut.reason || "", /task start e2e-task/);
+      assert.match(denyOut.reason || "", /e2e-task/);
+      assert.doesNotMatch(denyOut.reason || "", /\btask start\b/);
 
       const allowRaw = execSync(preToolCmd, {
         cwd: hookDir,
@@ -661,5 +664,143 @@ test("hooks.json subprocess e2e: commands execute from .agents/ and .agent/ cwd 
     } finally {
       fs.rmSync(repo, { recursive: true, force: true, maxRetries: 3 });
     }
+  }
+});
+
+test("PreInvocation plan-turn snapshot: blocks same-turn create/edit/--large/replay/recreate/cross-session, allows next-turn unchanged start and preserves raw prompt privacy", () => {
+  const repo = makeRepo(true);
+  try {
+    const cliPath = path.resolve(process.cwd(), "dist/cli.js");
+    const sid = "conv-plan-turn-1";
+    const runBridgedStart = (args: string[], sessionId = sid): { ok: boolean; out: string } => {
+      try {
+        const out = execFileSync(process.execPath, [cliPath, "task", "start", ...args], {
+          cwd: repo,
+          env: { ...process.env, TLX_SESSION_ID: sessionId },
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { ok: true, out };
+      } catch (err: unknown) {
+        const e = err as { stderr?: string; stdout?: string; message?: string };
+        return { ok: false, out: `${e.stdout || ""}${e.stderr || e.message || ""}` };
+      }
+    };
+
+    const preInv = (
+      conversationId: string,
+      lastUserInput: string,
+      invocationNum = 0,
+      initialNumSteps = 1,
+    ) =>
+      handlePreInvocation(repo, {
+        conversationId,
+        cwd: repo,
+        hookEventName: "PreInvocation",
+        invocationNum,
+        initialNumSteps,
+        lastUserInput,
+      });
+
+    // 1. Turn 1 (no active task yet): records lastUserInputHash (NOT raw prompt text) and clears snapshot
+    const secretPrompt = "请用 /swarm 重构支付模块 SECRET_PROMPT_TOKEN_99";
+    preInv(sid, secretPrompt, 0, 1);
+    const rawSessAfterTurn1 = fs.readFileSync(sessionFilePath(repo, sid), "utf8");
+    assert.doesNotMatch(rawSessAfterTurn1, /SECRET_PROMPT_TOKEN_99/);
+    const st1 = readSessionState(repo, sid);
+    assert.ok(st1.lastUserInputHash && /^[0-9a-f]{64}$/.test(st1.lastUserInputHash));
+    assert.equal(st1.turnPlanSnapshot, null);
+
+    // Same turn: create task and write valid plan.md
+    const task1 = createTask(repo, "pay-refactor", "Pay Refactor", sid);
+    const planV1 = "# Plan: Pay Refactor\n\n- Update `src/pay.ts`\n";
+    fs.writeFileSync(path.join(task1.absDir, "plan.md"), planV1, "utf8");
+
+    // Same-turn bridged start (normal, --large, and explicit --session override) all fail and keep planning
+    for (const startArgs of [["pay-refactor"], ["pay-refactor", "--large"], ["pay-refactor", "--session", "fake-sess"]]) {
+      const blocked = runBridgedStart(startArgs);
+      assert.equal(blocked.ok, false, `expected blocked for ${startArgs.join(" ")}`);
+      assert.match(blocked.out, /Cannot start "pay-refactor" in the same turn/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(task1.absDir, "task.json"), "utf8")).status, "planning");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(task1.absDir, "task.json"), "utf8")).startedAt, undefined);
+    }
+
+    // Subagent wakeup / follow-up invocation / duplicate identical prompt must NOT refresh snapshot
+    preInv(sid, secretPrompt, 1, 3);
+    preInv(sid, secretPrompt, 0, 6); // old input replay with invocationNum=0 (subagent wakeup shape)
+    preInv(sid, "[Message] sender=research done", 0, 7);
+    assert.equal(readSessionState(repo, sid).turnPlanSnapshot, null);
+    assert.equal(runBridgedStart(["pay-refactor"]).ok, false);
+
+    // 2. Turn 2: different user message refreshes turn snapshot; editing plan.md mid-turn blocks again
+    preInv(sid, "把细节再补一条", 0, 8);
+    assert.ok(readSessionState(repo, sid).turnPlanSnapshot);
+    const planV2 = "# Plan: Pay Refactor\n\n- Update `src/pay.ts`\n- Add unit tests\n";
+    fs.writeFileSync(path.join(task1.absDir, "plan.md"), planV2, "utf8");
+    const blockedAfterEdit = runBridgedStart(["pay-refactor"]);
+    assert.equal(blockedAfterEdit.ok, false);
+    assert.match(blockedAfterEdit.out, /Cannot start "pay-refactor" in the same turn/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(task1.absDir, "task.json"), "utf8")).status, "planning");
+
+    // 3. Turn 3: new user approval with unchanged plan (CRLF/LF normalized) succeeds; already-building start stays compatible
+    preInv(sid, "可以，开干", 0, 10);
+    fs.writeFileSync(path.join(task1.absDir, "plan.md"), planV2.replace(/\n/g, "\r\n"), "utf8");
+
+    // Cross-session isolation: another bridged session has no snapshot for this task -> rejected
+    const otherSid = "conv-plan-turn-other";
+    preInv(otherSid, "我也来开干", 0, 1);
+    assert.equal(runBridgedStart(["pay-refactor"], otherSid).ok, false);
+
+    // Original session succeeds and transitions planning -> building
+    const started = runBridgedStart(["pay-refactor"]);
+    assert.equal(started.ok, true, started.out);
+    assert.match(started.out, /Started task: .*pay-refactor \(status: building\)/);
+    const startedRecord = JSON.parse(fs.readFileSync(path.join(task1.absDir, "task.json"), "utf8")) as {
+      status: string;
+      startedAt?: string;
+    };
+    assert.equal(startedRecord.status, "building");
+    assert.ok(startedRecord.startedAt);
+
+    // Already-building task stays compatible across bridged sessions even without a planning snapshot
+    const alreadyBuilding = runBridgedStart(["pay-refactor"], otherSid);
+    assert.equal(alreadyBuilding.ok, true, alreadyBuilding.out);
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(task1.absDir, "task.json"), "utf8")).startedAt,
+      startedRecord.startedAt,
+    );
+
+    // 4. Same-day archive + recreate with identical slug & plan content gets a new instanceId -> cannot reuse old snapshot
+    const task2 = createTask(repo, "recreate-demo", "Recreate Demo", sid);
+    const fixedPlan = "# Plan: Recreate Demo\n\n- Edit `src/a.ts`\n";
+    fs.writeFileSync(path.join(task2.absDir, "plan.md"), fixedPlan, "utf8");
+    preInv(sid, "先看 recreate-demo", 0, 14);
+    assert.equal(readSessionState(repo, sid).turnPlanSnapshot?.taskInstanceId, task2.record.instanceId);
+
+    archiveTask(repo, "recreate-demo", sid);
+    assert.equal(readSessionState(repo, sid).turnPlanSnapshot, null);
+    const task2Recreated = createTask(repo, "recreate-demo", "Recreate Demo", sid);
+    assert.notEqual(task2Recreated.record.instanceId, task2.record.instanceId);
+    fs.writeFileSync(path.join(task2Recreated.absDir, "plan.md"), fixedPlan, "utf8");
+    // Even if snapshot were stale with old instanceId, recreate is blocked in same turn
+    assert.equal(runBridgedStart(["recreate-demo"]).ok, false);
+    preInv(sid, "确认新版 recreate-demo", 0, 16);
+    assert.equal(runBridgedStart(["recreate-demo"]).ok, true);
+
+    // 5. Large plan: blocked in same turn even with --large, succeeds next turn with --large
+    const largeTask = createTask(repo, "mega-bridged", "Mega Bridged", sid);
+    const megaPlan = [
+      "# Plan: Mega Bridged",
+      "",
+      ...Array.from({ length: 14 }, (_, i) => `- Touch \`src/mod${i + 1}.ts\``),
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(largeTask.absDir, "plan.md"), megaPlan, "utf8");
+    assert.equal(runBridgedStart(["mega-bridged", "--large"]).ok, false);
+    preInv(sid, "允许大切片开干", 0, 18);
+    assert.equal(runBridgedStart(["mega-bridged"]).ok, false); // still hits slice scope gate without --large
+    assert.equal(runBridgedStart(["mega-bridged", "--large"]).ok, true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

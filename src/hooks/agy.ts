@@ -1,7 +1,8 @@
 import path from "node:path";
 import { computeTestDiffFingerprint, type ModifiedTestFile } from "../core/diff-tests.js";
 import { findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
-import { markSessionTouched, recordReviewedTestDiffFingerprint } from "../core/session.js";
+import { recordHumanTurnPlanSnapshot } from "../core/plan-turn.js";
+import { markSessionTouched, readSessionState, recordReviewedTestDiffFingerprint } from "../core/session.js";
 import { resolveActiveTask } from "../core/task.js";
 import {
   evaluateStatusInjection,
@@ -58,8 +59,7 @@ const SUBAGENT_MESSAGE_RE = /^\[Message\]\s+(?:timestamp=|sender=)/;
 const SWARM_DIR_RE = /\bSWARM_DIR=\S+/;
 const SWARM_SKILL_RE = /\bload\s+the\s+swarm_(?:monitor|narrator)\s+skill\b/i;
 
-function canEmitUnboundHint(data: AgyHookInput): boolean {
-  if (typeof data.invocationNum === "number" && data.invocationNum > 0) return false;
+function isEligibleHumanInput(data: AgyHookInput): boolean {
   if (typeof data.initialNumSteps === "number" && data.initialNumSteps <= 0) return false;
   if (data.hookEventName === "PreInvocation" && data.initialNumSteps === undefined) return false;
   const trimmed = typeof data.lastUserInput === "string" ? data.lastUserInput.trim() : "";
@@ -68,6 +68,15 @@ function canEmitUnboundHint(data: AgyHookInput): boolean {
     return false;
   }
   return true;
+}
+
+function isHumanTurnStart(data: AgyHookInput): boolean {
+  return data.invocationNum === 0 && isEligibleHumanInput(data);
+}
+
+function canEmitUnboundHint(data: AgyHookInput): boolean {
+  if (typeof data.invocationNum === "number" && data.invocationNum > 0) return false;
+  return isEligibleHumanInput(data);
 }
 
 function normalizeRepoKey(root: string): string {
@@ -152,7 +161,13 @@ export function resolveHookRepoRoot(data: AgyHookInput): string | null {
 }
 
 export function handlePreInvocation(repoRoot: string, data: AgyHookInput): PreInvocationOutput {
-  const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
+  const rawConvId = (data.conversationId || "").trim();
+  const sessionId = sanitizeSessionId(rawConvId || "default");
+  if (rawConvId && sessionId !== "default" && isHumanTurnStart(data)) {
+    const sess = readSessionState(repoRoot, sessionId);
+    const active = sess.taskDir ? resolveActiveTask(repoRoot, undefined, sessionId) : null;
+    recordHumanTurnPlanSnapshot(repoRoot, sessionId, data.lastUserInput!, active);
+  }
   const message = evaluateStatusInjection(repoRoot, sessionId, canEmitUnboundHint(data));
   return message ? injectMessage(message) : {};
 }
@@ -183,16 +198,14 @@ export function handlePreToolUse(repoRoot: string, data: AgyHookInput): PreToolU
         decision: "deny",
         reason:
           `[tlx swarm gate] 当前任务 "${active.record.slug}" 处于 planning 态。` +
-          `请先将 Swarm 分工与模型配置写入 ${active.relDir}/plan.md 呈交用户确认，` +
-          `待批准并运行 \`${cliCmd} task start ${active.record.slug}\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+          `请先补齐并向用户展示 ${active.relDir}/plan.md 后停下等待确认（源码摸底请使用只读调研子代理），勿直接启动 swarm。`,
       };
     }
 
     return {
       decision: "deny",
       reason:
-        `[tlx swarm gate] 请先执行 \`${cliCmd} task create <slug>\` 将 Swarm 分工与模型配置写入 plan.md 呈交用户确认，` +
-        `待批准并运行 \`${cliCmd} task start <slug>\` 进入 building 态后再启动 swarm（源码摸底请使用只读调研子代理）。`,
+        `[tlx swarm gate] 请先执行 \`${cliCmd} task create <slug>\` 编写 plan.md 并呈交用户审阅后停下等待确认（源码摸底请使用只读调研子代理），勿直接启动 swarm。`,
     };
   }
 

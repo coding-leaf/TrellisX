@@ -1,0 +1,11 @@
+{
+  "slug": "swarm-plan-gate",
+  "dirName": "2026-12-25-swarm-plan-gate",
+  "title": "Desktop 中防止 Swarm 同轮跳过计划审阅",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-24T18:16:09.560Z",
+  "baseCommit": "fa63fdaab16bda996aae0ea4b018a4d2a88c875c9080f83c549321bf782bd62a",
+  "startedAt": "2026-12-24T18:31:09.836Z",
+  "archivedAt": "2026-12-24T19:01:36.377Z"
+}

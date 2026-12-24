@@ -5,6 +5,12 @@ import { DIR_RUNTIME, DIR_TRELLIS, readJson, sanitizeSessionId, toPosix, writeJs
 
 const MAX_FINGERPRINTS = 20;
 
+export interface PlanTurnSnapshot {
+  taskInstanceId: string;
+  taskRelDir: string;
+  planSha256: string;
+}
+
 export interface SessionState {
   sessionId: string;
   taskDir: string | null;
@@ -14,6 +20,8 @@ export interface SessionState {
   touched: boolean;
   stopFingerprints: string[];
   reviewedTestFingerprints: string[];
+  lastUserInputHash: string | null;
+  turnPlanSnapshot: PlanTurnSnapshot | null;
   updatedAt: string;
 }
 
@@ -46,6 +54,13 @@ export function resolveSessionId(explicit?: string, repoRoot?: string): string {
   return resolveCliSession(repoRoot, explicit).sessionId;
 }
 
+export function resolveBridgedAgySessionId(): string | null {
+  const tlxEnvRaw = trimNonEmpty(process.env.TLX_SESSION_ID);
+  if (!tlxEnvRaw) return null;
+  const sid = sanitizeSessionId(tlxEnvRaw);
+  return sid === "default" ? null : sid;
+}
+
 export function sessionFilePath(repoRoot: string, sessionId: string): string {
   return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);
 }
@@ -53,6 +68,28 @@ export function sessionFilePath(repoRoot: string, sessionId: string): string {
 function normalizeFingerprints(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((v): v is string => typeof v === "string" && v.length > 0).slice(-MAX_FINGERPRINTS);
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function normalizeTurnPlanSnapshot(raw: unknown): PlanTurnSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.taskInstanceId === "string" &&
+    obj.taskInstanceId.trim().length > 0 &&
+    typeof obj.taskRelDir === "string" &&
+    obj.taskRelDir.trim().length > 0 &&
+    typeof obj.planSha256 === "string" &&
+    SHA256_HEX_RE.test(obj.planSha256)
+  ) {
+    return {
+      taskInstanceId: obj.taskInstanceId.trim(),
+      taskRelDir: toPosix(obj.taskRelDir.trim()),
+      planSha256: obj.planSha256,
+    };
+  }
+  return null;
 }
 
 function normalizeSessionState(sid: string, raw: unknown): SessionState {
@@ -66,6 +103,11 @@ function normalizeSessionState(sid: string, raw: unknown): SessionState {
     touched: Boolean(obj?.touched),
     stopFingerprints: normalizeFingerprints(obj?.stopFingerprints),
     reviewedTestFingerprints: normalizeFingerprints(obj?.reviewedTestFingerprints),
+    lastUserInputHash:
+      typeof obj?.lastUserInputHash === "string" && SHA256_HEX_RE.test(obj.lastUserInputHash)
+        ? obj.lastUserInputHash
+        : null,
+    turnPlanSnapshot: normalizeTurnPlanSnapshot(obj?.turnPlanSnapshot),
     updatedAt: typeof obj?.updatedAt === "string" ? obj.updatedAt : new Date().toISOString(),
   };
 }
@@ -167,6 +209,7 @@ export function resetSessionsForArchivedTask(repoRoot: string, archivedTaskRelDi
     sess.slug = null;
     sess.lastInjectedStatusSig = null;
     sess.touched = false;
+    sess.turnPlanSnapshot = null;
     writeSessionState(repoRoot, sess);
   }
 }
