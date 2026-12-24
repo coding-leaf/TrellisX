@@ -1,0 +1,11 @@
+{
+  "slug": "task-authorization",
+  "dirName": "2026-12-24-task-authorization",
+  "title": "单片授权核心：送审快照与一次性开工校验",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-24T12:19:36.336Z",
+  "baseCommit": "fa63fdaab16bda996aae0ea4b018a4d2a88c875c9080f83c549321bf782bd62a",
+  "startedAt": "2026-12-24T12:23:41.468Z",
+  "archivedAt": "2026-12-24T13:46:28.227Z"
+}

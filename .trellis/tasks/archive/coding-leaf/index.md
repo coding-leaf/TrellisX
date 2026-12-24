@@ -10,3 +10,7 @@
 | 2026-12-23 | fix-hooks-cwd-and-plan-gates | Fix hook relative path, force-sync existing hooks, and enforce two-step tlx-plan gates | [plan.md](2026-12-23-fix-hooks-cwd-and-plan-gates/plan.md) |
 | 2026-12-24 | fix-preinvocation-dedup | 收口 PreInvocation 阶段去重与子代理豁免 | [plan.md](2026-12-24-fix-preinvocation-dedup/plan.md) |
 | 2026-12-24 | codex-hooks | codex-hooks | [plan.md](2026-12-24-codex-hooks/plan.md) |
+| 2026-12-24 | approval-probe | 验证 Antigravity 桌面 App 与本地 CLI 的授权事件 | [delivery.md](2026-12-24-approval-probe/delivery.md) |
+| 2026-12-24 | task-authorization | 单片授权核心：送审快照与一次性开工校验 | [delivery.md](2026-12-24-task-authorization/delivery.md) |
+| 2026-12-24 | agy-hook-authorization | 第三片 · 反重力聊天批准送审版本 | [delivery.md](2026-12-24-agy-hook-authorization/delivery.md) |
+| 2026-12-25 | approval-source-probe | 第四片 · 验证 Manual 开工批准的来源 | [delivery.md](2026-12-25-approval-source-probe/delivery.md) |

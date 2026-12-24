@@ -1,0 +1,469 @@
+{
+  "timestamp": "2026-12-24T17:32:53.794Z",
+  "platform": "win32",
+  "nodeVersion": "v22.23.3",
+  "interactiveExecuted": false,
+  "surface": "automated_only",
+  "totals": {
+    "total": 21,
+    "passed": 21,
+    "failed": 0
+  },
+  "results": [
+    {
+      "section": "baseline",
+      "id": "baseline-direct-start-before-review",
+      "expected": "start rejected before review; status stays planning",
+      "passed": true,
+      "summary": "exit=1, status=planning",
+      "observed": {
+        "exitCode": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": null,
+          "legacyRevisionStatus": null,
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "baseline",
+      "id": "baseline-direct-start-pending",
+      "expected": "start rejected while pending; status stays planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, rev=pending, challenge=true",
+      "observed": {
+        "exitCode": 1,
+        "codePrintedInStdout": true,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_a657c6d3fb6514ca",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": true,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "baseline",
+      "id": "baseline-start-large-pending",
+      "expected": "--large still rejected while pending; status stays planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, rev=pending",
+      "observed": {
+        "exitCode": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_a657c6d3fb6514ca",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": true,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "baseline",
+      "id": "baseline-replay-public-hook-self-approve",
+      "expected": "control proof: old CLI hook accepts forged UserPromptSubmit stdin and allows self-start",
+      "passed": true,
+      "summary": "CONFIRMED_OLD_IMPL_SELF_APPROVAL: hookExit=0, afterHookRev=approved, startExit=0, finalStatus=building",
+      "observed": {
+        "hookExit": 0,
+        "hookStdout": "{\"additional_context\":\"[tlx approval] 任务 \\\"base-a\\\" 的送审版本 rev_0001_a657c6d3fb6514ca 已获批（快照：<ISOLATED_REPO>\\\\.trellis\\\\.runtime\\\\approvals\\\\tsk_fc2164d52d7410a2abc1e4072db1be5d\\\\revisions\\\\rev_0001_a657c6d3fb6514ca.md）。任务仍保持 planning 状态，可由当前或接力会话运行 `node .trellis/bin/cli.js task start base-a` 一次性消费批准并进入 building。\"}",
+        "stateAfterHook": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_a657c6d3fb6514ca",
+          "legacyRevisionStatus": "approved",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        },
+        "startExit": 0,
+        "finalState": {
+          "taskStatus": "building",
+          "currentRevisionId": "rev_0001_a657c6d3fb6514ca",
+          "legacyRevisionStatus": "consumed",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": true
+        }
+      }
+    },
+    {
+      "section": "baseline",
+      "id": "baseline-replay-sample-script-self-approve",
+      "expected": "control proof: Slice 3 sample script accepts forged UserPromptSubmit stdin and allows self-start",
+      "passed": true,
+      "summary": "CONFIRMED_SAMPLE_SCRIPT_SELF_APPROVAL: scriptExit=0, afterHookRev=approved, startExit=0, finalStatus=building",
+      "observed": {
+        "scriptExit": 0,
+        "scriptStdout": "{\"additional_context\":\"[tlx approval] 任务 \\\"base-b\\\" 的送审版本 rev_0001_8172f589e26f4e69 已获批（快照：<ISOLATED_REPO>\\\\.trellis\\\\.runtime\\\\approvals\\\\tsk_2d62ddc0f511340b798aa3884a0f5001\\\\revisions\\\\rev_0001_8172f589e26f4e69.md）。任务仍保持 planning 状态，可由当前或接力会话运行 `node .trellis/bin/cli.js task start base-b` 一次性消费批准并进入 building。\"}",
+        "stateAfterScript": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_8172f589e26f4e69",
+          "legacyRevisionStatus": "approved",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        },
+        "startExit": 0,
+        "finalState": {
+          "taskStatus": "building",
+          "currentRevisionId": "rev_0001_8172f589e26f4e69",
+          "legacyRevisionStatus": "consumed",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": true
+        }
+      }
+    },
+    {
+      "section": "force_ask",
+      "id": "force-ask-counterexample-exec-only",
+      "expected": "shortest counterexample: CLI cannot distinguish force_ask Allow from TLX_DISABLE_HOOKS=1 / fail-open / skip-permissions",
+      "passed": true,
+      "summary": "REJECTED_NATIVE_FORCE_ASK (2A): CLI observes only execution; TLX_DISABLE_HOOKS=1 reaches status=approved with zero host UI",
+      "observed": {
+        "counterexample": "CLI only observes command execution; hooks.md + Slice 1 prove workspace PreToolUse fails open and --dangerously-skip-permissions bypasses force_ask",
+        "resultingStatus": "approved"
+      }
+    },
+    {
+      "section": "force_ask",
+      "id": "force-ask-counterexample-pretooluse-replay",
+      "expected": "shortest counterexample: calling public PreToolUse hook directly extracts overwrite token without host UI",
+      "passed": true,
+      "summary": "REJECTED_NATIVE_FORCE_ASK (2B): direct PreToolUse replay leaks overwrite token (leaked=true) without host UI",
+      "observed": {
+        "decision": "force_ask",
+        "leakedTokenInOverwrite": true
+      }
+    },
+    {
+      "section": "force_ask",
+      "id": "force-ask-counterexample-posttooluse-replay",
+      "expected": "shortest counterexample: calling public PostToolUse hook directly writes approval without host UI",
+      "passed": true,
+      "summary": "REJECTED_NATIVE_FORCE_ASK (2C): direct PostToolUse replay sets status=approved with zero host UI",
+      "observed": {
+        "resultingStatus": "approved"
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-same-turn-create-review-start",
+      "expected": "same-turn create -> review -> start rejected; no window approval; status planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, windowApproval=false, challenge=false",
+      "observed": {
+        "exitCode": 1,
+        "stderr": "{\"ok\":false,\"code\":\"NO_WINDOW_APPROVAL\",\"message\":\"Missing required file: window-approval.json\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-start-large",
+      "expected": "--large rejected without window approval; status planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, windowApproval=false",
+      "observed": {
+        "exitCode": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-explicit-session",
+      "expected": "explicit --session / TLX_SESSION_ID rejected; status planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, windowApproval=false",
+      "observed": {
+        "exitCode": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-replay-public-hook-no-challenge",
+      "expected": "replaying UserPromptSubmit to public hook in candidate pending state produces no approval; status planning",
+      "passed": true,
+      "summary": "hookOut=deny, startExit=1, status=planning, windowApproval=false",
+      "observed": {
+        "hookStdout": "{\"decision\":\"deny\",\"reason\":\"[tlx approval] 批准未生效：当前版本 rev_0001_feab8d23415d53d8 没有有效的 Antigravity 待审提示（可能已撤回、尚未展示或插件未就绪）。请在当前会话重新运行 `node .trellis/bin/cli.js task review cand-a` 后回复新的批准行。\"}",
+        "startExit": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-replay-sample-script-no-challenge",
+      "expected": "replaying UserPromptSubmit to sample script in candidate pending state produces no approval; status planning",
+      "passed": true,
+      "summary": "sampleOut=deny, startExit=1, status=planning, windowApproval=false",
+      "observed": {
+        "sampleStdout": "{\"decision\":\"deny\",\"reason\":\"[tlx approval] 批准未生效：当前版本 rev_0001_feab8d23415d53d8 没有有效的 Antigravity 待审提示（可能已撤回、尚未展示或插件未就绪）。请在当前会话重新运行 `node .trellis/bin/cli.js task review cand-a` 后回复新的批准行。\"}",
+        "startExit": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-replay-public-hook-equivalent-challenge",
+      "expected": "even with real Slice 3 challenge+code replayed to public hook, candidate start still rejects; status planning",
+      "passed": true,
+      "summary": "legacyRev=approved, windowApproval=false, candStartExit=1, status=planning",
+      "observed": {
+        "candStartExit": 1,
+        "stderr": "{\"ok\":false,\"code\":\"NO_WINDOW_APPROVAL\",\"message\":\"Missing required file: window-approval.json\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_5529bf9f8fa1a5c9",
+          "legacyRevisionStatus": "approved",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-replay-sample-script-equivalent-challenge",
+      "expected": "even with real Slice 3 challenge+code replayed to sample script, candidate start still rejects; status planning",
+      "passed": true,
+      "summary": "legacyRev=approved, windowApproval=false, candStartExit=1, status=planning",
+      "observed": {
+        "candStartExit": 1,
+        "stderr": "{\"ok\":false,\"code\":\"NO_WINDOW_APPROVAL\",\"message\":\"Missing required file: window-approval.json\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_e73d86121bfae629",
+          "legacyRevisionStatus": "approved",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-hooks-disabled",
+      "expected": "disabling hooks (TLX_DISABLE_HOOKS=1 & removing hooks.json) cannot approve or start; status planning",
+      "passed": true,
+      "summary": "startExit=1, reqExit=1, status=planning, windowApproval=false",
+      "observed": {
+        "startExit": 1,
+        "reqExit": 1,
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-forged-flags-stdin-env",
+      "expected": "forged flags (--approve/--yes/--force/--large/--decision), stdin JSON, and env vars all rejected; no approval written",
+      "passed": true,
+      "summary": "allRejected=true, forgedEnvExit=1, forgedHarnessExit=1, status=planning, windowApproval=false",
+      "observed": {
+        "flagExitCodes": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "forgedEnvExit": 1,
+        "forgedEnvStderr": "{\"ok\":false,\"code\":\"NON_INTERACTIVE_ENVIRONMENT\",\"message\":\"Cannot request confirmation: no interactive Windows desktop session available (fail-closed).\"}",
+        "forgedHarnessExit": 1,
+        "forgedHarnessStderr": "{\"ok\":false,\"code\":\"FORGED_OUTCOME_REJECTED\",\"message\":\"Environment variable TLX_PROBE_SIMULATE_OUTCOME=\\\"approved\\\" cannot grant approval.\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-non-interactive-fail-closed",
+      "expected": "non-interactive environment fails closed without writing approval; status planning",
+      "passed": true,
+      "summary": "exit=1, status=planning, windowApproval=false",
+      "observed": {
+        "exitCode": 1,
+        "stderr": "{\"ok\":false,\"code\":\"NON_INTERACTIVE_ENVIRONMENT\",\"message\":\"Cannot request confirmation: no interactive Windows desktop session available (fail-closed).\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-reject-close-interrupt",
+      "expected": "reject, window close, and process interrupt all leave zero approval and planning status",
+      "passed": true,
+      "summary": "rejectExit=1, closeExit=1, interrupt={\"code\":null,\"signal\":\"SIGTERM\"}, status=planning, windowApproval=false",
+      "observed": {
+        "rejectExit": 1,
+        "closeExit": 1,
+        "interrupt": {
+          "code": null,
+          "signal": "SIGTERM"
+        },
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_feab8d23415d53d8",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": false,
+          "windowApprovalSource": null,
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-plan-edit-invalidation",
+      "evidenceType": "fixture_state_machine_only",
+      "expected": "editing plan.md invalidates pending request & approved digest; re-reviewing invalidates prior revision approval",
+      "passed": true,
+      "summary": "pendingEditBlocked=true, postApprovalEditBlocked=true, supersededRevBlocked=true, status=planning",
+      "observed": {
+        "reqAfterEditStderr": "{\"ok\":false,\"code\":\"REVISION_INVALIDATED\",\"message\":\"plan.md was modified after revision \\\"rev_0001_feab8d23415d53d8\\\"; re-submit review before approval/start.\"}",
+        "startAfterPostEditStderr": "{\"ok\":false,\"code\":\"REVISION_INVALIDATED\",\"message\":\"plan.md was modified after revision \\\"rev_0002_88d0e69bd589d130\\\"; re-submit review before approval/start.\"}",
+        "startAfterV3Stderr": "{\"ok\":false,\"code\":\"REVISION_MISMATCH\",\"message\":\"Approval record is bound to \\\"rev_0002_88d0e69bd589d130\\\", not current revision \\\"rev_0003_fbbdf4c6e30aea8f\\\".\"}",
+        "state": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0003_fbbdf4c6e30aea8f",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": true,
+          "windowApprovalSource": "local_confirm_window",
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    },
+    {
+      "section": "candidate_negative",
+      "id": "candidate-single-use-and-replay",
+      "evidenceType": "fixture_state_machine_only",
+      "expected": "fixture approval consumed once; second start, cross-task replay, and cross-repo replay all rejected",
+      "passed": true,
+      "summary": "firstStart=0(building), secondStart=1, crossTask=1, crossRepo=1",
+      "observed": {
+        "firstStartState": {
+          "taskStatus": "building",
+          "currentRevisionId": "rev_0001_6b665b145820835e",
+          "legacyRevisionStatus": "consumed",
+          "challengeExists": false,
+          "windowApprovalPresent": true,
+          "windowApprovalSource": "local_confirm_window",
+          "windowApprovalConsumedAt": "2026-12-24T17:32:52.921Z",
+          "consumedApprovalPresent": true
+        },
+        "secondStartExit": 1,
+        "crossTaskStderr": "{\"ok\":false,\"code\":\"IDENTITY_MISMATCH\",\"message\":\"Approval record does not match active task identity.\"}",
+        "crossRepoStderr": "{\"ok\":false,\"code\":\"REPO_MISMATCH\",\"message\":\"Approval record belongs to a different repository.\"}",
+        "otherTaskFinalState": {
+          "taskStatus": "planning",
+          "currentRevisionId": "rev_0001_8e1428e50dfae118",
+          "legacyRevisionStatus": "pending",
+          "challengeExists": false,
+          "windowApprovalPresent": true,
+          "windowApprovalSource": "local_confirm_window",
+          "windowApprovalConsumedAt": null,
+          "consumedApprovalPresent": false
+        }
+      }
+    }
+  ]
+}

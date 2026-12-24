@@ -1,0 +1,12 @@
+{
+  "slug": "approval-source-probe",
+  "dirName": "2026-12-25-approval-source-probe",
+  "title": "第四片 · 验证 Manual 开工批准的来源",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-24T16:33:36.169Z",
+  "baseCommit": "fa63fdaab16bda996aae0ea4b018a4d2a88c875c9080f83c549321bf782bd62a",
+  "taskId": "tsk_bd26f52b005953e52a341cfe38673271",
+  "startedAt": "2026-12-24T16:38:43.662Z",
+  "archivedAt": "2026-12-24T17:34:11.200Z"
+}

@@ -1,0 +1,11 @@
+{
+  "slug": "approval-probe",
+  "dirName": "2026-12-24-approval-probe",
+  "title": "验证 Antigravity 桌面 App 与本地 CLI 的授权事件",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-24T09:49:27.510Z",
+  "baseCommit": "fa63fdaab16bda996aae0ea4b018a4d2a88c875c9080f83c549321bf782bd62a",
+  "startedAt": "2026-12-24T09:52:03.917Z",
+  "archivedAt": "2026-12-24T11:26:30.811Z"
+}
