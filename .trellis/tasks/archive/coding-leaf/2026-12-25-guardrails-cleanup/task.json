@@ -1,0 +1,12 @@
+{
+  "slug": "guardrails-cleanup",
+  "dirName": "2026-12-25-guardrails-cleanup",
+  "title": "治理保护、去解锁诱饵与归档验收核账",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-25T02:45:10.411Z",
+  "instanceId": "tsk_e424565d42ee0281",
+  "baseCommit": "c821a723fc3dddd876d18182e811c33232df3c56c5f091703a471599ac5736eb",
+  "startedAt": "2026-12-25T02:47:08.191Z",
+  "archivedAt": "2026-12-25T02:59:46.255Z"
+}

@@ -804,3 +804,77 @@ test("PreInvocation plan-turn snapshot: blocks same-turn create/edit/--large/rep
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("PreToolUse: building-phase governance gate enforces explicit plan whitelist, protects task.json & .ack.json, allows unbound light edits and legacy fallback", () => {
+  const repo = makeRepo(false);
+  try {
+    // 1. Unbound session: light governance edits remain allowed
+    assert.equal(toolUse(repo, "sess-free", "edit_file", { Path: path.join(repo, "AGENTS.md") }).decision, "allow");
+    assert.equal(toolUse(repo, "sess-free", "write_file", { Path: path.join(repo, ".trellis/spec/api.md") }).decision, "allow");
+
+    // 2. Building task with explicit governance whitelist (exact file + trailing '/' dir prefix; prose mention & fenced example ignored)
+    const task = createTask(repo, "gov-agy", "Gov Agy", "sess-gov");
+    fs.writeFileSync(
+      path.join(task.absDir, "plan.md"),
+      [
+        "# Plan: Gov Agy",
+        "",
+        "- **治理变更**：`.agents/skills/tlx-plan/SKILL.md`、`.trellis/spec/api/`",
+        "- 验证时遵守 `AGENTS.md` 与 `.trellis/spec/other.md`",
+        "```markdown",
+        "- **治理变更**：AGENTS.md",
+        "```",
+        "- Touch `src/feature.ts`",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    startTask(repo, "gov-agy", { sessionId: "sess-gov" });
+
+    // Declared exact file, declared dir prefix, normal source, and plan.md are allowed
+    for (const rel of [
+      ".agents/skills/tlx-plan/SKILL.md",
+      ".trellis/spec/api/auth.md",
+      "src/feature.ts",
+      `${task.relDir}/plan.md`,
+    ]) {
+      assert.equal(toolUse(repo, "sess-gov", "edit_file", { Path: path.join(repo, rel) }).decision, "allow", `expected allow for ${rel}`);
+    }
+
+    // Undeclared governance files (including prose-mentioned AGENTS.md, nested AGENTS.md, .ack.json, task.json, sibling skill, .trellis/bin, .codex) are denied
+    for (const rel of [
+      "AGENTS.md",
+      "packages/web/AGENTS.md",
+      ".trellis/spec/other.md",
+      ".trellis/spec/.ack.json",
+      ".agents/skills/tlx-verify/SKILL.md",
+      ".agent/hooks.json",
+      ".codex/hooks.json",
+      ".trellis/bin/cli.js",
+      `${task.relDir}/task.json`,
+    ]) {
+      const res = toolUse(repo, "sess-gov", "write_file", { Path: path.join(repo, rel) });
+      assert.equal(res.decision, "deny", `expected deny for ${rel}`);
+      assert.match(res.reason || "", /\[tlx governance gate\]/);
+      assert.match(res.reason || "", /治理变更/);
+    }
+
+    // Editing plan.md mid-building cannot expand snapshotted whitelist
+    fs.writeFileSync(path.join(task.absDir, "plan.md"), "# Plan\n\n- **治理变更**：AGENTS.md\n", "utf8");
+    assert.equal(toolUse(repo, "sess-gov", "edit_file", { Path: path.join(repo, "AGENTS.md") }).decision, "deny");
+
+    // 3. Legacy building task without approvedGovernancePaths falls back to plan.md explicit slot
+    const legacyTask = createTask(repo, "gov-legacy", "Gov Legacy", "sess-legacy");
+    fs.writeFileSync(path.join(legacyTask.absDir, "plan.md"), "# Plan\n\n- **治理变更**：`AGENTS.md`\n", "utf8");
+    startTask(repo, "gov-legacy", { sessionId: "sess-legacy" });
+    const legacyJsonPath = path.join(legacyTask.absDir, "task.json");
+    const legacyRaw = JSON.parse(fs.readFileSync(legacyJsonPath, "utf8")) as Record<string, unknown>;
+    delete legacyRaw.approvedGovernancePaths;
+    fs.writeFileSync(legacyJsonPath, JSON.stringify(legacyRaw, null, 2), "utf8");
+
+    assert.equal(toolUse(repo, "sess-legacy", "edit_file", { Path: path.join(repo, "AGENTS.md") }).decision, "allow");
+    assert.equal(toolUse(repo, "sess-legacy", "edit_file", { Path: path.join(repo, ".codex/hooks.json") }).decision, "deny");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

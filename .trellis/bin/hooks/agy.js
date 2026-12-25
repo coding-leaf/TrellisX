@@ -1,5 +1,6 @@
 import path from "node:path";
 import { computeTestDiffFingerprint } from "../core/diff-tests.js";
+import { formatGovernanceGateReason, isGovernancePathApproved, isProtectedGovernanceRelPath, resolveTaskApprovedGovernancePaths, } from "../core/governance.js";
 import { findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
 import { recordHumanTurnPlanSnapshot } from "../core/plan-turn.js";
 import { markSessionTouched, readSessionState, recordReviewedTestDiffFingerprint } from "../core/session.js";
@@ -171,6 +172,18 @@ export function handlePreToolUse(repoRoot, data) {
                 decision: "deny",
                 reason: formatPlanningGateReason(repoRoot, active, [rel]),
             };
+        }
+        if (active?.record.status === "building") {
+            const rel = relPosix(repoRoot, absTarget);
+            if (rel && isProtectedGovernanceRelPath(rel)) {
+                const approved = resolveTaskApprovedGovernancePaths(active);
+                if (!isGovernancePathApproved(rel, approved)) {
+                    return {
+                        decision: "deny",
+                        reason: formatGovernanceGateReason(active, [rel]),
+                    };
+                }
+            }
         }
         if (isTouchedTarget(repoRoot, absTarget)) {
             markSessionTouched(repoRoot, sessionId);

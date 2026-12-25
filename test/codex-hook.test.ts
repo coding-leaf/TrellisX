@@ -636,3 +636,69 @@ test("CLI `hook codex`: spaced repo root and nested subdir dispatch cleanly with
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("PreToolUse apply_patch: building-phase governance gate blocks undeclared governance files (including mixed batches, Move to, task.json, .ack.json) and allows explicit whitelist & unbound edits", () => {
+  const repo = makeRepo({ withGit: false });
+  try {
+    // 1. Unbound session allows light governance edits
+    assert.deepEqual(
+      invokeCodex({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-free",
+        cwd: repo,
+        tool_name: "apply_patch",
+        tool_input: { command: patchOf("*** Update File: AGENTS.md") },
+      }),
+      {},
+    );
+
+    // 2. Building task with explicit governance whitelist
+    const task = createTask(repo, "codex-gov", "Codex Gov", "codex-gov-sess");
+    fs.writeFileSync(
+      path.join(task.absDir, "plan.md"),
+      "# Plan: Codex Gov\n\n- **治理变更**：`.agents/skills/tlx-build/SKILL.md`, `.trellis/spec/core/`\n- Check `AGENTS.md` commands\n",
+      "utf8",
+    );
+    startTask(repo, "codex-gov", { sessionId: "codex-gov-sess" });
+
+    // Allowed: declared exact file, declared dir prefix, normal code, plan.md
+    assert.deepEqual(
+      invokeCodex({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-gov-sess",
+        cwd: repo,
+        tool_name: "apply_patch",
+        tool_input: {
+          command: patchOf(
+            "*** Update File: src/app.ts",
+            "*** Update File: .agents/skills/tlx-build/SKILL.md",
+            "*** Add File: .trellis/spec/core/rules.md",
+            `*** Update File: ${task.relDir}/plan.md`,
+          ),
+        },
+      }),
+      {},
+    );
+
+    // Denied: mixed batch containing undeclared AGENTS.md, Move to .trellis/spec/.ack.json, and task.json
+    for (const cmd of [
+      patchOf("*** Update File: src/app.ts", "*** Update File: AGENTS.md"),
+      patchOf("*** Update File: src/tmp.json", "*** Move to: .trellis/spec/.ack.json"),
+      patchOf(`*** Update File: ${task.relDir}/task.json`),
+      patchOf("*** Update File: .agents/skills/tlx-verify/SKILL.md"),
+    ]) {
+      const denied = invokeCodex({
+        hook_event_name: "PreToolUse",
+        session_id: "codex-gov-sess",
+        cwd: repo,
+        tool_name: "apply_patch",
+        tool_input: { command: cmd },
+      });
+      const hso = denied.hookSpecificOutput as { permissionDecision?: string; permissionDecisionReason?: string } | undefined;
+      assert.equal(hso?.permissionDecision, "deny");
+      assert.match(hso?.permissionDecisionReason || "", /\[tlx governance gate\]/);
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

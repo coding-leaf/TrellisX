@@ -5,6 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parseFlags } from "../src/cli.js";
+import {
+  isGovernancePathApproved,
+  isProtectedGovernanceRelPath,
+  parseApprovedGovernancePaths,
+} from "../src/core/governance.js";
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
 import { bindSessionToTask } from "../src/core/session.js";
@@ -429,13 +434,20 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
 
     assert.throws(
       () => startTask(repo, "mega-files", { sessionId: "sess-mega" }),
-      /Slice scope gate blocked "mega-files".*--large/,
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /Slice scope gate blocked "mega-files"/);
+        assert.doesNotMatch(msg, /--large/);
+        return true;
+      },
     );
     assert.equal(resolveActiveTask(repo, "mega-files")?.record.status, "planning");
     assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:planning");
 
     const startedLarge = startTask(repo, "mega-files", { sessionId: "sess-mega", large: true });
     assert.equal(startedLarge.record.status, "building");
+    assert.equal(startedLarge.record.largeSliceApproved, true);
+    assert.deepEqual(startedLarge.record.approvedGovernancePaths, []);
     assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:building");
 
     const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
@@ -588,6 +600,95 @@ test("startTask enforces turn snapshot only for bridged Antigravity sessions; st
     assert.equal(resolveActiveTask(repo, "bridged-api")?.record.status, "planning");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("startTask snapshots approvedGovernancePaths & largeSliceApproved once on planning->building and preserves snapshot on building re-entry", () => {
+  const repo = makeTempRepo(false);
+  try {
+    const task = createTask(repo, "gov-snap", "Gov Snap", "sess-gov");
+    fs.writeFileSync(
+      path.join(task.absDir, "plan.md"),
+      [
+        "# Plan: Gov Snap",
+        "",
+        "- **治理变更**：`.agents/skills/tlx-plan/SKILL.md`, `.trellis/spec/api/`（同步文档）",
+        "- 实跑 `AGENTS.md` 中的命令，遵守 `.trellis/spec/other.md`",
+        "```markdown",
+        "- **治理变更**：AGENTS.md",
+        "```",
+        "- Edit `src/core/app.ts`",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const started = startTask(repo, "gov-snap", { sessionId: "sess-gov" });
+    assert.equal(started.record.status, "building");
+    assert.equal(started.record.largeSliceApproved, false);
+    assert.deepEqual(started.record.approvedGovernancePaths, [
+      ".agents/skills/tlx-plan/SKILL.md",
+      ".trellis/spec/api/",
+    ]);
+
+    // Mutating plan.md during building and re-running startTask --large must NOT expand snapshot or flip largeSliceApproved
+    fs.writeFileSync(
+      path.join(task.absDir, "plan.md"),
+      "# Plan: Gov Snap\n\n- **治理变更**：`AGENTS.md`, `.agents/`\n- Edit `src/core/app.ts`\n",
+      "utf8",
+    );
+    const reentered = startTask(repo, "gov-snap", { sessionId: "sess-gov", large: true });
+    assert.equal(reentered.record.status, "building");
+    assert.equal(reentered.record.largeSliceApproved, false);
+    assert.deepEqual(reentered.record.approvedGovernancePaths, [
+      ".agents/skills/tlx-plan/SKILL.md",
+      ".trellis/spec/api/",
+    ]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("governance parser & matcher handle Markdown links, bold-colon variants, traversal/none rejection, dir-prefix non-bleed, and CLI-managed state protection", () => {
+  const parsed = parseApprovedGovernancePaths(
+    [
+      "# Plan",
+      "- **治理变更**：[tlx-plan](.agents/skills/tlx-plan/SKILL.md), [api spec](.trellis/spec/api.md)（同步）",
+      "- **治理变更：** `AGENTS.md`、`.trellis/spec/`",
+      "- 治理文件变更: 无, none, N/A, -, ../AGENTS.md, .trellis/spec/../bin/cli.js, /etc/passwd, C:\\Windows\\win.ini",
+      "```markdown",
+      "- **治理变更**：.codex/hooks.json",
+      "```",
+    ].join("\n"),
+  );
+  assert.deepEqual(parsed, [
+    ".agents/skills/tlx-plan/SKILL.md",
+    ".trellis/spec/",
+    ".trellis/spec/api.md",
+    "AGENTS.md",
+  ]);
+
+  // Exact file & trailing '/' dir prefix match cleanly without sibling bleed
+  assert.equal(isGovernancePathApproved(".agents/skills/tlx-plan/SKILL.md", parsed), true);
+  assert.equal(isGovernancePathApproved(".trellis/spec/auth.md", [".trellis/spec/"]), true);
+  assert.equal(isGovernancePathApproved(".trellis/spec2/auth.md", [".trellis/spec/"]), false);
+  assert.equal(isGovernancePathApproved(".trellis/spec/auth.md", [".trellis/spec"]), false);
+
+  // CLI-managed state files (.ack.json and task.json) are never unlocked even by directory prefix or explicit path
+  assert.equal(isProtectedGovernanceRelPath(".trellis/spec/.ack.json"), true);
+  assert.equal(isGovernancePathApproved(".trellis/spec/.ack.json", [".trellis/spec/", ".trellis/spec/.ack.json"]), false);
+  assert.equal(
+    isGovernancePathApproved(".trellis/tasks/alice/2026-12-25-demo/task.json", [
+      ".trellis/tasks/",
+      ".trellis/tasks/alice/2026-12-25-demo/task.json",
+    ]),
+    false,
+  );
+
+  // Windows case-insensitivity parity
+  if (process.platform === "win32") {
+    assert.equal(isProtectedGovernanceRelPath("agents.md"), true);
+    assert.equal(isGovernancePathApproved("agents.md", ["AGENTS.md"]), true);
   }
 });
 

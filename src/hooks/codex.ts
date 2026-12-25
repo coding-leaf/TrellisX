@@ -1,3 +1,9 @@
+import {
+  formatGovernanceGateReason,
+  isGovernancePathApproved,
+  isProtectedGovernanceRelPath,
+  resolveTaskApprovedGovernancePaths,
+} from "../core/governance.js";
 import { findRepoRoot, isPathInside, relPosix, repoCliCommand, sanitizeSessionId } from "../core/paths.js";
 import { markSessionTouched } from "../core/session.js";
 import { resolveActiveTask } from "../core/task.js";
@@ -153,6 +159,28 @@ export function handleCodexPreToolUse(
           permissionDecisionReason:
             `[tlx planning gate] Task "${active.record.slug}" is in planning phase; apply_patch contains an empty/malformed file header and was blocked. ` +
             `Only "${active.relDir}/**" may be edited during planning. Present plan.md to the user and run \`${repoCliCommand(repoRoot)} task start ${active.record.slug}\` after approval.`,
+        },
+      };
+    }
+  }
+
+  if (active?.record.status === "building") {
+    const approved = resolveTaskApprovedGovernancePaths(active);
+    const blockedGov: string[] = [];
+    const seenGov = new Set<string>();
+    for (const absTarget of inRepoTargets) {
+      const rel = relPosix(repoRoot, absTarget);
+      if (rel && isProtectedGovernanceRelPath(rel) && !isGovernancePathApproved(rel, approved) && !seenGov.has(rel)) {
+        seenGov.add(rel);
+        blockedGov.push(rel);
+      }
+    }
+    if (blockedGov.length > 0) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: formatGovernanceGateReason(active, blockedGov),
         },
       };
     }

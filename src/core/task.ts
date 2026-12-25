@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isTestFilePath } from "./diff-tests.js";
 import { getHeadCommit, isGitRepo } from "./git.js";
+import { parseApprovedGovernancePaths } from "./governance.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 import {
   assertPlanTurnReadyForStart,
@@ -36,6 +37,8 @@ export interface TaskRecord {
   baseCommit?: string | null;
   startedAt?: string;
   archivedAt?: string;
+  approvedGovernancePaths?: string[];
+  largeSliceApproved?: boolean;
 }
 
 export interface ActiveTaskEntry {
@@ -448,22 +451,28 @@ export function startTask(
     );
   }
 
+  const planPath = path.join(found.absDir, "plan.md");
+  const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : "";
+
   if (!options.large) {
-    const planPath = path.join(found.absDir, "plan.md");
-    const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : "";
     const scope = analyzePlanScope(planText);
     if (scope.exceedsLimit) {
-      const cli = repoCliCommand(repoRoot);
       throw new Error(
         `Slice scope gate blocked "${found.record.slug}": ${found.relDir}/plan.md ${scope.reasons.join(" and ")}. ` +
           `Split into smaller independently verifiable slices (keep this plan to Slice 1), ` +
-          `or rerun \`${cli} task start ${found.record.slug} --large\` if the user explicitly approved a large slice.`,
+          `or present the scope to the user to decide whether to split or explicitly approve a large slice.`,
       );
     }
   }
 
-  if (found.record.status === "planning" && options.bridgedSessionId) {
+  const wasPlanning = found.record.status === "planning";
+  if (wasPlanning && options.bridgedSessionId) {
     assertPlanTurnReadyForStart(repoRoot, options.bridgedSessionId, found);
+  }
+
+  if (wasPlanning) {
+    found.record.approvedGovernancePaths = parseApprovedGovernancePaths(planText);
+    found.record.largeSliceApproved = Boolean(options.large);
   }
 
   found.record.status = "building";
