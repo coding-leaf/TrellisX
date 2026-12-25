@@ -28,6 +28,7 @@ import {
   useTask,
 } from "../src/core/task.js";
 import { clearLocalUser, resolveUser, setLocalUser } from "../src/core/user.js";
+import { renderPlanTemplate } from "../src/templates/content.js";
 
 function makeTempRepo(withGit = false): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-task-test-"));
@@ -684,6 +685,20 @@ test("governance parser & matcher handle Markdown links, bold-colon variants, tr
       ".trellis/tasks/alice/2026-12-25-demo/task.json",
     ]),
     false,
+  );
+
+  // Default plan template governance slot parses to empty whitelist, and parenthetical notes with commas/semicolons stay intact
+  const defaultTemplate = renderPlanTemplate("Demo");
+  assert.match(defaultTemplate, /- \*\*治理变更\*\*：无（/);
+  assert.deepEqual(parseApprovedGovernancePaths(defaultTemplate), []);
+  assert.deepEqual(
+    parseApprovedGovernancePaths(
+      [
+        "- **治理变更**：无（仅本片拟改对外契约或治理文件时显式列路径，常规改动保持“无”）",
+        "- **治理变更**：`.trellis/spec/api.md`（同步字段、状态码；仅契约），`AGENTS.md`（精简红线，勿超限）",
+      ].join("\n"),
+    ),
+    [".trellis/spec/api.md", "AGENTS.md"],
   );
 
   // Windows case-insensitivity parity

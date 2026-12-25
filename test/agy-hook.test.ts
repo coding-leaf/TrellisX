@@ -46,6 +46,8 @@ test("PreInvocation: unbound 1-line hint once, slug:status dedup across turns, z
       initialNumSteps: 1,
       lastUserInput: "q1",
     }).injectSteps?.[0]?.systemMessage.systemMessage || "";
+    assert.match(hintMsg, /\[tlx\] Workflow:/);
+    assert.match(hintMsg, /tlx-plan/);
     assert.match(hintMsg, /checkout-fix \(planning\)/);
     assert.doesNotMatch(hintMsg, /teammate-task/);
     assert.match(hintMsg, /node \.trellis\/bin\/cli\.js task use/);
@@ -407,12 +409,19 @@ test("Stop: O(1) fast-path, triggers on touched or building, dedups fingerprints
     fs.writeFileSync(sessionFilePath(repo, "plan-sess"), JSON.stringify(planSess, null, 2), "utf8");
     assert.deepEqual(stopOf(repo, "plan-sess"), {});
 
-    // 4. Building task triggers Stop even when untouched (e.g. edits via shell)
+    // 4. Building task triggers Stop even when untouched (e.g. edits via shell); undeclared stale spec gets locked-during-building guidance
     fs.writeFileSync(path.join(planTask.absDir, "plan.md"), "# Plan\n\nApproved.\n", "utf8");
     startTask(repo, "plan-skip", { sessionId: "build-shell" });
     useTask(repo, "plan-skip", "build-shell");
     assert.equal(readSessionState(repo, "build-shell").touched, false);
-    assert.equal(stopOf(repo, "build-shell").decision, "continue");
+    const buildStop = stopOf(repo, "build-shell");
+    assert.equal(buildStop.decision, "continue");
+    assert.match(buildStop.reason || "", /locked during building/);
+    assert.match(buildStop.reason || "", /Do not edit them during building/);
+    assert.match(buildStop.reason || "", /task archive/);
+    assert.match(buildStop.reason || "", /no new task required/);
+    assert.doesNotMatch(buildStop.reason || "", /sync affected Spec\(s\)/);
+    assert.doesNotMatch(buildStop.reason || "", /spec ack/);
 
     // 5. CLI `diff-tests` suppresses reviewed test diff until a new deletion changes fingerprint
     ackSpec(repo, ".trellis/spec/auth.md");
@@ -452,7 +461,7 @@ test("Multi-workspace repo resolution, TLX_DISABLE_HOOKS bypass, and runAgyHook 
       "{}",
     );
 
-    // Unbound human first turn still receives positive non-empty injectSteps from repoB
+    // Unbound human first turn still receives positive non-empty injectSteps from repoB (deduped to 1 combined step)
     const multiUnbound = JSON.parse(
       runAgyHook(
         "pre-invocation",
@@ -467,6 +476,8 @@ test("Multi-workspace repo resolution, TLX_DISABLE_HOOKS bypass, and runAgyHook 
         }),
       ),
     ) as { injectSteps?: Array<{ systemMessage: { systemMessage: string } }> };
+    assert.equal(multiUnbound.injectSteps?.length, 1);
+    assert.match(multiUnbound.injectSteps?.[0]?.systemMessage.systemMessage || "", /\[tlx\] Workflow:/);
     assert.match(multiUnbound.injectSteps?.[0]?.systemMessage.systemMessage || "", /b-task \(planning\)/);
 
     // Subagent payload emits {} and creates no session file
@@ -857,6 +868,9 @@ test("PreToolUse: building-phase governance gate enforces explicit plan whitelis
       assert.equal(res.decision, "deny", `expected deny for ${rel}`);
       assert.match(res.reason || "", /\[tlx governance gate\]/);
       assert.match(res.reason || "", /治理变更/);
+      assert.match(res.reason || "", /task archive/);
+      assert.match(res.reason || "", /no new task required/);
+      assert.doesNotMatch(res.reason || "", /spec ack/);
     }
 
     // Editing plan.md mid-building cannot expand snapshotted whitelist
@@ -876,5 +890,124 @@ test("PreToolUse: building-phase governance gate enforces explicit plan whitelis
     assert.equal(toolUse(repo, "sess-legacy", "edit_file", { Path: path.join(repo, ".codex/hooks.json") }).decision, "deny");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("Stop: building phase splits approved vs undeclared stale specs without contradicting governance gate", () => {
+  const repo = makeRepo(true);
+  try {
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".trellis/spec"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/api.ts"), "export const api = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const auth = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, ".trellis/spec/api.md"), "---\ncovers:\n  - src/api.ts\n---\n# API\n", "utf8");
+    fs.writeFileSync(path.join(repo, ".trellis/spec/auth.md"), "---\ncovers:\n  - src/auth.ts\n---\n# Auth\n", "utf8");
+    ackSpec(repo, ".trellis/spec/api.md");
+    ackSpec(repo, ".trellis/spec/auth.md");
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "baseline"], { cwd: repo, stdio: "ignore" });
+
+    const task = createTask(repo, "split-stale", "Split Stale", "split-sess");
+    fs.writeFileSync(
+      path.join(task.absDir, "plan.md"),
+      "# Plan: Split Stale\n\n- **治理变更**：`.trellis/spec/api.md`\n- Touch `src/api.ts` and `src/auth.ts`\n",
+      "utf8",
+    );
+    startTask(repo, "split-stale", { sessionId: "split-sess" });
+
+    fs.writeFileSync(path.join(repo, "src/api.ts"), "export const api = 2;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/auth.ts"), "export const auth = 2;\n", "utf8");
+
+    const stop = stopOf(repo, "split-sess");
+    assert.equal(stop.decision, "continue");
+    assert.match(stop.reason || "", /Stale Spec\(s\): \.trellis\/spec\/api\.md.*sync affected Spec\(s\)/);
+    assert.match(stop.reason || "", /Stale Spec\(s\) locked during building.*\.trellis\/spec\/auth\.md.*Do not edit them during building/);
+    assert.match(stop.reason || "", /task archive/);
+    assert.doesNotMatch(stop.reason || "", /spec ack/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("PreInvocation: injects concise workflow reminder once on new conversation even with zero active tasks, dedups multi-workspace, and stays silent for subagents", () => {
+  const repoA = makeRepo(false);
+  const repoB = makeRepo(false);
+  try {
+    // 1. Fresh human turn in 0-task repo gets workflow reminder once, then {} on turn 2
+    const first = handlePreInvocation(repoA, {
+      conversationId: "fresh-zero",
+      cwd: repoA,
+      hookEventName: "PreInvocation",
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "帮我看看这里",
+    });
+    const msg = first.injectSteps?.[0]?.systemMessage.systemMessage || "";
+    assert.match(msg, /^\[tlx\] Workflow:/);
+    assert.match(msg, /tlx-plan/);
+    assert.match(msg, /node \.trellis\/bin\/cli\.js task create/);
+    assert.doesNotMatch(msg, /Active task\(s\) in repo:/);
+
+    assert.deepEqual(
+      handlePreInvocation(repoA, {
+        conversationId: "fresh-zero",
+        cwd: repoA,
+        hookEventName: "PreInvocation",
+        invocationNum: 0,
+        initialNumSteps: 2,
+        lastUserInput: "第二轮",
+      }),
+      {},
+    );
+
+    // 2. Multi-workspace with 0 active tasks in both repos emits only 1 workflow reminder (no duplicate)
+    const multiZero = JSON.parse(
+      runAgyHook(
+        "pre-invocation",
+        JSON.stringify({
+          conversationId: "mw-zero-sess",
+          cwd: repoA,
+          workspacePaths: [repoA, repoB],
+          hookEventName: "PreInvocation",
+          invocationNum: 0,
+          initialNumSteps: 1,
+          lastUserInput: "hello",
+        }),
+      ),
+    ) as { injectSteps?: Array<{ systemMessage: { systemMessage: string } }> };
+    assert.equal(multiZero.injectSteps?.length, 1);
+    assert.match(multiZero.injectSteps?.[0]?.systemMessage.systemMessage || "", /^\[tlx\] Workflow:/);
+    assert.equal(
+      runAgyHook(
+        "pre-invocation",
+        JSON.stringify({
+          conversationId: "mw-zero-sess",
+          cwd: repoA,
+          workspacePaths: [repoA, repoB],
+          hookEventName: "PreInvocation",
+          invocationNum: 0,
+          initialNumSteps: 2,
+          lastUserInput: "turn 2",
+        }),
+      ),
+      "{}",
+    );
+
+    // 3. Subagent in 0-task repo still returns {} and creates no session file
+    assert.deepEqual(
+      handlePreInvocation(repoA, {
+        conversationId: "sub-zero",
+        cwd: repoA,
+        hookEventName: "PreInvocation",
+        invocationNum: 0,
+        initialNumSteps: 0,
+        lastUserInput: "subagent task",
+      }),
+      {},
+    );
+    assert.equal(fs.existsSync(sessionFilePath(repoA, "sub-zero")), false);
+  } finally {
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
   }
 });

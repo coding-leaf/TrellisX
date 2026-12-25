@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { computeTestDiffFingerprint, filterRiskyModifiedTests, scanTestDiff } from "../core/diff-tests.js";
 import { isGitRepo, resolveGitCommit } from "../core/git.js";
+import { isGovernancePathApproved, resolveTaskApprovedGovernancePaths } from "../core/governance.js";
 import { DIR_RUNTIME, DIR_TRELLIS, isPathInside, repoCliCommand } from "../core/paths.js";
 import {
   buildStatusSig,
@@ -71,12 +72,17 @@ export function evaluateStatusInjection(
       return null;
     }
     if (!sess.unboundHintShown) {
+      markUnboundHintShown(repoRoot, sess);
+      const cliCmd = repoCliCommand(repoRoot);
+      const lines = [
+        `[tlx] Workflow: Q&A -> answer directly; small/clear edit -> edit & verify; cross-module/contract/trade-off -> tlx-plan & \`${cliCmd} task create <slug>\` (align plan.md before \`task start\`).`,
+      ];
       const repoTasks = listActiveTasks(repoRoot, { owner: resolveUser(repoRoot).user, includeUnowned: true });
       if (repoTasks.length > 0) {
-        markUnboundHintShown(repoRoot, sess);
         const summary = repoTasks.map((t) => `${t.record.slug} (${t.record.status})`).join(", ");
-        return `[tlx] Active task(s) in repo: ${summary}. Run \`${repoCliCommand(repoRoot)} task use <slug>\` to continue; ignore for unrelated work.`;
+        lines.push(`Active task(s) in repo: ${summary}. Run \`${cliCmd} task use <slug>\` to continue; ignore for unrelated work.`);
       }
+      return lines.join("\n");
     }
     if (cleared) writeSessionState(repoRoot, sess);
     return null;
@@ -111,8 +117,19 @@ export function evaluateStopAudit(repoRoot: string, sessionId: string): string |
 
   if (specRes.stale.length === 0 && riskyTests.length === 0) return null;
 
+  const approvedGovPaths =
+    active?.record.status === "building" ? resolveTaskApprovedGovernancePaths(active) : null;
+  const isSpecLockedInBuilding = (specRelPath: string): boolean =>
+    Boolean(approvedGovPaths && !isGovernancePathApproved(specRelPath, approvedGovPaths));
+
   const fpPayload = JSON.stringify({
-    stale: specRes.stale.map((s) => ({ spec: s.spec, changed: [...s.changedFiles].sort() })).sort((a, b) => a.spec.localeCompare(b.spec)),
+    stale: specRes.stale
+      .map((s) => ({
+        spec: s.spec,
+        changed: [...s.changedFiles].sort(),
+        locked: isSpecLockedInBuilding(s.spec),
+      }))
+      .sort((a, b) => a.spec.localeCompare(b.spec)),
     tests: riskyTests
       .map((t) => ({ file: t.file, del: t.deletedEntireFile, cnt: t.removedLineCount, lines: t.suspectedAssertionLines }))
       .sort((a, b) => a.file.localeCompare(b.file)),
@@ -124,10 +141,24 @@ export function evaluateStopAudit(repoRoot: string, sessionId: string): string |
   const cliCmd = repoCliCommand(repoRoot);
   const parts: string[] = [];
   if (specRes.stale.length > 0) {
-    const staleList = specRes.stale
-      .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
-      .join("; ");
-    parts.push(`Stale Spec(s): ${staleList}. Run \`${cliCmd} spec check\` and sync affected Spec(s) if contracts/boundaries changed.`);
+    const formatStaleList = (entries: typeof specRes.stale): string =>
+      entries
+        .map((s) => `${s.spec} (changed: ${s.changedFiles.slice(0, 5).join(", ")}${s.changedFiles.length > 5 ? ", ..." : ""})`)
+        .join("; ");
+    const editableStale = specRes.stale.filter((s) => !isSpecLockedInBuilding(s.spec));
+    const lockedStale = specRes.stale.filter((s) => isSpecLockedInBuilding(s.spec));
+
+    if (editableStale.length > 0) {
+      parts.push(
+        `Stale Spec(s): ${formatStaleList(editableStale)}. Run \`${cliCmd} spec check\` and sync affected Spec(s) if contracts/boundaries changed.`,
+      );
+    }
+    if (lockedStale.length > 0 && active) {
+      parts.push(
+        `Stale Spec(s) locked during building (not declared under "- **治理变更**：" in ${active.relDir}/plan.md): ${formatStaleList(lockedStale)}. ` +
+          `Do not edit them during building; run \`${cliCmd} spec check\`, report contract impacts and any proposed draft to the user, then update after \`${cliCmd} task archive\` upon confirmation (no new task required; for pure refactors, let the user acknowledge in a standalone terminal).`,
+      );
+    }
   }
   if (riskyTests.length > 0) {
     const testList = riskyTests.map((t) => `${t.file}${t.deletedEntireFile ? " [DELETED]" : ` (-${t.removedLineCount} lines)`}`).join(", ");

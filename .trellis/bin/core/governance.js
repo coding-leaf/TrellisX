@@ -63,6 +63,35 @@ function cleanDeclaredPathToken(rawToken) {
         return null;
     return hasTrailingSlash ? `${norm}/` : norm;
 }
+function splitGovernanceParts(raw) {
+    const parts = [];
+    let buf = "";
+    let i = 0;
+    while (i < raw.length) {
+        const ch = raw[i];
+        if (ch === "(" || ch === "（") {
+            const closeCh = ch === "(" ? ")" : "）";
+            const closeIdx = raw.indexOf(closeCh, i + 1);
+            if (closeIdx !== -1) {
+                buf += raw.slice(i, closeIdx + 1);
+                i = closeIdx + 1;
+                continue;
+            }
+        }
+        if (ch === "," || ch === "，" || ch === "、" || ch === ";" || ch === "；") {
+            if (buf.trim())
+                parts.push(buf);
+            buf = "";
+            i += 1;
+            continue;
+        }
+        buf += ch;
+        i += 1;
+    }
+    if (buf.trim())
+        parts.push(buf);
+    return parts;
+}
 /**
  * Extracts explicitly declared governance paths from `- **治理变更**：...` lines in `plan.md`,
  * ignoring fenced code blocks. Defaults to an empty list when omitted.
@@ -94,7 +123,7 @@ export function parseApprovedGovernancePaths(planText) {
         const match = GOVERNANCE_BULLET_RE.exec(line);
         if (!match)
             continue;
-        for (const part of match[1].split(/[,，、;；]+/)) {
+        for (const part of splitGovernanceParts(match[1])) {
             const cleaned = cleanDeclaredPathToken(part);
             if (!cleaned)
                 continue;
@@ -151,5 +180,5 @@ export function formatGovernanceGateReason(active, blockedPaths) {
     const targetsLabel = blockedPaths.length === 1 ? `"${blockedPaths[0]}"` : blockedPaths.map((p) => `"${p}"`).join(", ");
     return (`[tlx governance gate] Task "${active.record.slug}" is in building phase; editing governance file ${targetsLabel} is blocked ` +
         `because it was not explicitly declared under "- **治理变更**：" in ${active.relDir}/plan.md. ` +
-        `Focus on current task scope, or confirm with the user before updating governance files.`);
+        `Focus on current task scope; report any proposed draft to the user, then update governance files after \`task archive\` upon confirmation (no new task required; for pure refactors, let the user acknowledge in a standalone terminal).`);
 }

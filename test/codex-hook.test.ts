@@ -139,6 +139,8 @@ test("UserPromptSubmit: unbound hint + dedup, phase injection + dedup, task crea
     assert.deepEqual(Object.keys(hint), ["hookSpecificOutput"]);
     const hso = hint.hookSpecificOutput as { hookEventName: string; additionalContext: string };
     assert.equal(hso.hookEventName, "UserPromptSubmit");
+    assert.match(hso.additionalContext, /\[tlx\] Workflow:/);
+    assert.match(hso.additionalContext, /tlx-plan/);
     assert.match(hso.additionalContext, /codex-slice \(planning\)/);
     assert.doesNotMatch(hso.additionalContext, /other-owner-task/);
     assert.match(hso.additionalContext, /node \.trellis\/bin\/cli\.js task use/);
@@ -211,13 +213,35 @@ test("UserPromptSubmit: unbound hint + dedup, phase injection + dedup, task crea
       {},
     );
 
-    // Archive clears status sig so next prompt emits {} cleanly
+    // Archive clears status sig so next prompt emits {} cleanly (already-bound session does not re-emit workflow hint)
     archiveTask(repo, "codex-slice", "sess-A");
     assert.equal(readSessionState(repo, "sess-A").lastInjectedStatusSig, null);
     assert.equal(readSessionState(repo, "sess-C").lastInjectedStatusSig, null);
     assert.equal(readSessionState(repo, "sess-D").lastInjectedStatusSig, null);
     assert.deepEqual(
       invokeCodex({ hook_event_name: "UserPromptSubmit", session_id: "sess-A", cwd: repo }),
+      {},
+    );
+
+    // Brand-new session after archive (0 active tasks in repo) still receives concise workflow reminder once, then {}
+    const freshZero = invokeCodex({
+      hook_event_name: "UserPromptSubmit",
+      session_id: "sess-fresh-zero",
+      cwd: repo,
+      prompt: "new conversation",
+    });
+    const freshHso = freshZero.hookSpecificOutput as { hookEventName: string; additionalContext: string };
+    assert.equal(freshHso.hookEventName, "UserPromptSubmit");
+    assert.match(freshHso.additionalContext, /^\[tlx\] Workflow:/);
+    assert.match(freshHso.additionalContext, /node \.trellis\/bin\/cli\.js task create/);
+    assert.doesNotMatch(freshHso.additionalContext, /Active task\(s\) in repo:/);
+    assert.deepEqual(
+      invokeCodex({
+        hook_event_name: "UserPromptSubmit",
+        session_id: "sess-fresh-zero",
+        cwd: repo,
+        prompt: "second turn",
+      }),
       {},
     );
   } finally {
@@ -569,6 +593,10 @@ test("Stop: returns top-level decision=block with shared spec/diff-tests/fingerp
     const buildStop = invokeCodex({ hook_event_name: "Stop", session_id: "build-shell", cwd: repo });
     assert.equal(buildStop.decision, "block");
     assert.match(String(buildStop.reason), /auth\.md/);
+    assert.match(String(buildStop.reason), /locked during building/);
+    assert.match(String(buildStop.reason), /task archive/);
+    assert.doesNotMatch(String(buildStop.reason), /sync affected Spec\(s\)/);
+    assert.doesNotMatch(String(buildStop.reason), /spec ack/);
 
     // 5. diff-tests reviewed fingerprint suppresses Stop until a new deletion changes fingerprint
     ackSpec(repo, ".trellis/spec/auth.md");
@@ -697,6 +725,8 @@ test("PreToolUse apply_patch: building-phase governance gate blocks undeclared g
       const hso = denied.hookSpecificOutput as { permissionDecision?: string; permissionDecisionReason?: string } | undefined;
       assert.equal(hso?.permissionDecision, "deny");
       assert.match(hso?.permissionDecisionReason || "", /\[tlx governance gate\]/);
+      assert.match(hso?.permissionDecisionReason || "", /task archive/);
+      assert.doesNotMatch(hso?.permissionDecisionReason || "", /spec ack/);
     }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

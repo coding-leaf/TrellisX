@@ -208,6 +208,7 @@ export function bindSessionToTask(
   const sess = readSessionState(repoRoot, resolveSessionId(sessionId, repoRoot));
   sess.taskDir = toPosix(taskRelDir);
   sess.slug = slug;
+  sess.unboundHintShown = true;
   sess.lastInjectedStatusSig = status === "planning" || status === "building" ? buildStatusSig(slug, status) : null;
   writeSessionState(repoRoot, sess);
   return sess;

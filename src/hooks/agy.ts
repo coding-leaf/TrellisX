@@ -292,10 +292,28 @@ export function runAgyHook(mode: string, rawStdin: string): string {
 
     if (mode === "pre-invocation") {
       const roots = resolveWorkspaceRepoRoots(data);
-      const injectSteps: NonNullable<PreInvocationOutput["injectSteps"]> = [];
+      const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
+      const hasBoundRoot = roots.some((root) => {
+        const sess = readSessionState(root, sessionId);
+        return Boolean(sess.taskDir && resolveActiveTask(root, undefined, sessionId));
+      });
+      const rawSteps: NonNullable<PreInvocationOutput["injectSteps"]> = [];
       for (const root of roots) {
         const out = handlePreInvocation(root, data);
-        if (out.injectSteps?.length) injectSteps.push(...out.injectSteps);
+        if (out.injectSteps?.length) rawSteps.push(...out.injectSteps);
+      }
+      const isGenericWorkflowOnly = (msg: string): boolean =>
+        msg.startsWith("[tlx] Workflow:") && !msg.includes("\nActive task(s) in repo:");
+      const hasSpecificStep =
+        hasBoundRoot || rawSteps.some((step) => !isGenericWorkflowOnly(step.systemMessage.systemMessage));
+      const injectSteps: NonNullable<PreInvocationOutput["injectSteps"]> = [];
+      let keptGenericWorkflow = false;
+      for (const step of rawSteps) {
+        if (isGenericWorkflowOnly(step.systemMessage.systemMessage)) {
+          if (hasSpecificStep || keptGenericWorkflow) continue;
+          keptGenericWorkflow = true;
+        }
+        injectSteps.push(step);
       }
       return JSON.stringify(injectSteps.length > 0 ? { injectSteps } : {});
     }

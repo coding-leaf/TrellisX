@@ -231,11 +231,28 @@ export function runAgyHook(mode, rawStdin) {
         const data = parsed;
         if (mode === "pre-invocation") {
             const roots = resolveWorkspaceRepoRoots(data);
-            const injectSteps = [];
+            const sessionId = sanitizeSessionId((data.conversationId || "").trim() || "default");
+            const hasBoundRoot = roots.some((root) => {
+                const sess = readSessionState(root, sessionId);
+                return Boolean(sess.taskDir && resolveActiveTask(root, undefined, sessionId));
+            });
+            const rawSteps = [];
             for (const root of roots) {
                 const out = handlePreInvocation(root, data);
                 if (out.injectSteps?.length)
-                    injectSteps.push(...out.injectSteps);
+                    rawSteps.push(...out.injectSteps);
+            }
+            const isGenericWorkflowOnly = (msg) => msg.startsWith("[tlx] Workflow:") && !msg.includes("\nActive task(s) in repo:");
+            const hasSpecificStep = hasBoundRoot || rawSteps.some((step) => !isGenericWorkflowOnly(step.systemMessage.systemMessage));
+            const injectSteps = [];
+            let keptGenericWorkflow = false;
+            for (const step of rawSteps) {
+                if (isGenericWorkflowOnly(step.systemMessage.systemMessage)) {
+                    if (hasSpecificStep || keptGenericWorkflow)
+                        continue;
+                    keptGenericWorkflow = true;
+                }
+                injectSteps.push(step);
             }
             return JSON.stringify(injectSteps.length > 0 ? { injectSteps } : {});
         }
