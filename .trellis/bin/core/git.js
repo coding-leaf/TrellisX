@@ -111,11 +111,14 @@ export function getChangedFilesSince(cwd, baseCommit) {
     const resolvedBase = baseCommit ? resolveGitCommit(cwd, baseCommit) : null;
     if (resolvedBase) {
         const head = getHeadCommit(cwd);
-        if (head && head !== resolvedBase) {
-            const committed = runGit(cwd, ["diff", "--name-only", `${resolvedBase}..HEAD`]);
-            if (committed.ok) {
-                for (const f of splitLines(committed.stdout))
-                    files.add(f);
+        if (head) {
+            const effectiveBase = getMergeBase(cwd, resolvedBase, "HEAD") ?? resolvedBase;
+            if (head !== effectiveBase) {
+                const committed = runGit(cwd, ["diff", "--name-only", `${effectiveBase}..HEAD`]);
+                if (committed.ok) {
+                    for (const f of splitLines(committed.stdout))
+                        files.add(f);
+                }
             }
         }
     }

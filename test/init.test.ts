@@ -159,6 +159,8 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.match(refreshedPlanSkill, /用户确认后再执行/);
     assert.match(refreshedPlanSkill, /进入 `building` 态，再启动 Swarm 建队与编码子代理派工/);
     assert.match(refreshedPlanSkill, /后续切片通过新一轮 `task create` 与 `plan\.md` 开启独立闭环/);
+    assert.match(refreshedPlanSkill, /行为级断言或真实调用链核查/);
+    assert.match(refreshedPlanSkill, /已知未测项/);
     assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
     assert.ok(forced.created.includes(".agents/skills/tlx-build/SKILL.md"));
     const refreshedBuildSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-build/SKILL.md"), "utf8");
@@ -176,10 +178,13 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.match(refreshedVerifySkill, /单一真相与模块内聚/);
     assert.match(refreshedVerifySkill, /故障语义与状态闭环/);
     assert.match(refreshedVerifySkill, /跨层契约对齐/);
+    assert.match(refreshedVerifySkill, /仅有编译或静态扫描证据.*直接判 `Blocker` 打回/);
+    assert.match(refreshedVerifySkill, /于 `task archive` 之后再执行 `tlx-distill`/);
     assert.match(refreshedVerifySkill, /tlx-distill/);
     const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
     assert.match(refreshedDistillSkill, /watch: \[\]/);
     assert.match(refreshedDistillSkill, /弃选原因与重评前提/);
+    assert.match(refreshedDistillSkill, /未声明对应治理变更的 `building` 态任务.*`task archive` 后再落盘治理文件/);
     assert.ok(forced.created.includes(".agents/skills/tlx-ui/SKILL.md"));
     const refreshedUiSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-ui/SKILL.md"), "utf8");
     assert.match(refreshedUiSkill, /编写或修改前端页面、UI 组件与界面文案时使用/);

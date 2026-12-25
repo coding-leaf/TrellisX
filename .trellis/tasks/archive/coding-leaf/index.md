@@ -17,3 +17,4 @@
 | 2026-12-25 | swarm-plan-gate | Desktop 中防止 Swarm 同轮跳过计划审阅 | [delivery.md](2026-12-25-swarm-plan-gate/delivery.md) |
 | 2026-12-25 | spec-on-demand | Spec 按需浮出与正面 Skill 收口 | [plan.md](2026-12-25-spec-on-demand/plan.md) |
 | 2026-12-25 | guardrails-cleanup | 治理保护、去解锁诱饵与归档验收核账 | [plan.md](2026-12-25-guardrails-cleanup/plan.md) |
+| 2026-12-25 | delivery-audit-gate | 交付核账、禁静默 spec ack 与验收底线（Slice 2） | [plan.md](2026-12-25-delivery-audit-gate/plan.md) |

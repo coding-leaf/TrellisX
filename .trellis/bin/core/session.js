@@ -24,12 +24,31 @@ export function resolveCliSession(repoRoot, explicit) {
 export function resolveSessionId(explicit, repoRoot) {
     return resolveCliSession(repoRoot, explicit).sessionId;
 }
+/**
+ * Antigravity-only bridged session identifier for `task start` (`turnPlanSnapshot` gate).
+ * Must NOT read `CODEX_THREAD_ID`, because Codex hooks do not record `turnPlanSnapshot`.
+ */
 export function resolveBridgedAgySessionId() {
     const tlxEnvRaw = trimNonEmpty(process.env.TLX_SESSION_ID);
     if (!tlxEnvRaw)
         return null;
     const sid = sanitizeSessionId(tlxEnvRaw);
     return sid === "default" ? null : sid;
+}
+/**
+ * Cross-host bridged AI agent session identifier (Antigravity `TLX_SESSION_ID` or Codex `CODEX_THREAD_ID`).
+ * Intentionally does NOT gate on `isCodexHooksConfigured` and ignores explicit `--session` flags.
+ */
+export function resolveBridgedAgentSessionId() {
+    for (const envVal of [process.env.TLX_SESSION_ID, process.env.CODEX_THREAD_ID]) {
+        const raw = trimNonEmpty(envVal);
+        if (!raw)
+            continue;
+        const sid = sanitizeSessionId(raw);
+        if (sid !== "default")
+            return sid;
+    }
+    return null;
 }
 export function sessionFilePath(repoRoot, sessionId) {
     return path.join(repoRoot, DIR_TRELLIS, DIR_RUNTIME, "sessions", `${sanitizeSessionId(sessionId)}.json`);

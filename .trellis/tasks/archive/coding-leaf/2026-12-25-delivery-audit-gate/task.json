@@ -1,0 +1,18 @@
+{
+  "slug": "delivery-audit-gate",
+  "dirName": "2026-12-25-delivery-audit-gate",
+  "title": "交付核账、禁静默 spec ack 与验收底线（Slice 2）",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-25T03:12:08.267Z",
+  "instanceId": "tsk_853ffa368d33dbf0",
+  "baseCommit": "f350a00abd229ab1cc3f496a2d23b83ed60f10e20ea99e4474c1ebe39dea9b34",
+  "approvedGovernancePaths": [
+    ".agents/skills/tlx-distill/SKILL.md",
+    ".agents/skills/tlx-plan/SKILL.md",
+    ".agents/skills/tlx-verify/SKILL.md"
+  ],
+  "largeSliceApproved": false,
+  "startedAt": "2026-12-25T03:27:47.905Z",
+  "archivedAt": "2026-12-25T03:36:06.777Z"
+}

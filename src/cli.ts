@@ -7,7 +7,11 @@ import { parseFlags } from "./core/flags.js";
 import { getGitRepoRoot, isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot, REPO_CLI_CMD, repoCliCommand } from "./core/paths.js";
-import { resolveBridgedAgySessionId, resolveCliSession } from "./core/session.js";
+import {
+  resolveBridgedAgentSessionId,
+  resolveBridgedAgySessionId,
+  resolveCliSession,
+} from "./core/session.js";
 import { ackSpecs, checkSpecs, findArchiveSpecTipAreas, matchSpecs } from "./core/spec.js";
 import {
   archiveTask,
@@ -391,6 +395,9 @@ function main(): void {
       const archived = archiveTask(repoRoot, positional[0], sessionId, explicitUser);
       console.log(`Archived: ${archived.archivedRelDir}`);
       console.log(`Index updated: ${archived.indexRelPath}`);
+      for (const warning of archived.warnings) {
+        console.log(`Audit: ${warning}`);
+      }
       const tipAreas = findArchiveSpecTipAreas(repoRoot, archived.record.baseCommit);
       if (tipAreas.length > 0) {
         const preview = tipAreas.slice(0, 4).join(", ") + (tipAreas.length > 4 ? ", ..." : "");
@@ -460,7 +467,7 @@ function main(): void {
             console.log(`    changed: ${entry.changedFiles.join(", ")}`);
           }
           console.log(
-            `Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, run \`${cliHint} spec ack <spec-path> [spec-path...]\`.`,
+            "Action: update affected Spec(s) minimally only when external contracts or non-obvious gotchas changed (do not mirror source code); for pure refactors/comments/tests, confirm with the user and let the developer acknowledge in a standalone terminal.",
           );
         }
         if (res.unacked.length > 0) {
@@ -492,7 +499,10 @@ function main(): void {
 
     if (sub === "ack") {
       if (positional.length === 0) throw new Error(`Usage: ${cliHint} spec ack <spec-path> [spec-path...]`);
-      const ackedList = ackSpecs(repoRoot, positional);
+      const bridgedAgentSession = resolveBridgedAgentSessionId();
+      const ackedList = ackSpecs(repoRoot, positional, {
+        requireSpecChanged: Boolean(bridgedAgentSession),
+      });
       for (const acked of ackedList) {
         console.log(
           `Acked ${acked.specRelPath} (specHash=${acked.specHash.slice(0, 8)}, files=${acked.fileCount}) -> .trellis/spec/.ack.json`,

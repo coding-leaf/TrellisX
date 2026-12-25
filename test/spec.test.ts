@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getChangedFilesSince } from "../src/core/git.js";
 import { isTargetIgnored, matchesGlob, patternIntersectsTarget } from "../src/core/glob.js";
 import { initProject } from "../src/core/init.js";
 import { ackSpec, ackSpecs, checkSpecs, findArchiveSpecTipAreas, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
@@ -304,12 +305,15 @@ test("ackSpecs supports atomic multi-path ack, deduplicates paths, and rejects a
     assert.throws(() => ackSpecs(repo, ["backend/api.md", "backend/nonexistent.md"]), /not found/);
     assert.deepEqual(readAckMap(repo), ackBefore);
 
-    // Multi-path ack via CLI (including duplicate path) succeeds in one write and clears both stale specs
+    // Multi-path ack via CLI (including duplicate path) succeeds in standalone terminal and clears both stale specs
     const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+    const standaloneEnv = { ...process.env };
+    delete standaloneEnv.TLX_SESSION_ID;
+    delete standaloneEnv.CODEX_THREAD_ID;
     const out = execFileSync(
       process.execPath,
       [cliPath, "spec", "ack", ".trellis/spec/backend/api.md", "frontend/ui.md", "backend/api.md"],
-      { cwd: repo, encoding: "utf8" },
+      { cwd: repo, env: standaloneEnv, encoding: "utf8" },
     );
     assert.match(out, /Acked \.trellis\/spec\/backend\/api\.md/);
     assert.match(out, /Acked \.trellis\/spec\/frontend\/ui\.md/);
@@ -450,5 +454,114 @@ test("findArchiveSpecTipAreas emits uncovered areas for 0-spec multi-area slices
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(nonGitRepo, { recursive: true, force: true });
+  }
+});
+
+test("bridged agent sessions block silent stale spec ack atomically while allowing initial, modified, clean idempotent, and standalone acks", () => {
+  const repo = makeGitRepo();
+  const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+  const baseEnv = { ...process.env };
+  delete baseEnv.TLX_SESSION_ID;
+  delete baseEnv.CODEX_THREAD_ID;
+
+  const runCli = (args: string[], extraEnv: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [cliPath, ...args], {
+      cwd: repo,
+      env: { ...baseEnv, ...extraEnv },
+      encoding: "utf8",
+    });
+
+  try {
+    fs.mkdirSync(path.join(repo, ".trellis/spec/frontend"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/frontend/ui.md"),
+      "---\ncovers:\n  - src/ui/**/*.tsx\n---\n# UI Spec\n",
+      "utf8",
+    );
+    fs.mkdirSync(path.join(repo, "src/ui"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src/ui/Button.tsx"), "export const Button = () => null;\n", "utf8");
+
+    // 1. First-time ack (no existing entry in .ack.json) is allowed under AGY or Codex bridged sessions (even without .codex/hooks.json)
+    const firstAgy = runCli(["spec", "ack", "backend/api.md"], { TLX_SESSION_ID: "agy-sess-1" });
+    assert.equal(firstAgy.status, 0, firstAgy.stderr);
+    const firstCodex = runCli(["spec", "ack", "frontend/ui.md"], { CODEX_THREAD_ID: "codex-thread-1" });
+    assert.equal(firstCodex.status, 0, firstCodex.stderr);
+
+    // 2. Clean (non-stale) spec idempotent re-ack is allowed under bridged sessions
+    const cleanAgy = runCli(["spec", "ack", "backend/api.md"], { TLX_SESSION_ID: "agy-sess-1" });
+    assert.equal(cleanAgy.status, 0, cleanAgy.stderr);
+    const cleanCodex = runCli(["spec", "ack", "frontend/ui.md"], { CODEX_THREAD_ID: "codex-thread-1" });
+    assert.equal(cleanCodex.status, 0, cleanCodex.stderr);
+
+    // 3. Make backend/api.md stale (Spec unchanged), and edit both frontend/ui.md Spec + code (valid modified Spec)
+    fs.writeFileSync(path.join(repo, "src/api/routes/user.ts"), "export const v = 2;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src/ui/Button.tsx"), "export const Button = () => <button>v2</button>;\n", "utf8");
+    fs.appendFileSync(path.join(repo, ".trellis/spec/frontend/ui.md"), "\n- Button renders v2 label\n", "utf8");
+
+    // spec check stale output must NOT give a copy-pasteable `spec ack` command; unacked output still keeps `spec ack`
+    const checkOut = runCli(["spec", "check"]);
+    assert.equal(checkOut.status, 0);
+    const staleSection = checkOut.stdout.split("missing or outdated")[0] ?? "";
+    assert.match(staleSection, /may be stale/);
+    assert.doesNotMatch(staleSection, /\bspec ack\b/);
+    assert.match(staleSection, /standalone terminal/);
+    assert.match(checkOut.stdout, /spec-modified/);
+    assert.match(checkOut.stdout, /spec ack \.trellis\/spec\/frontend\/ui\.md/);
+
+    // 4. Multi-path ack under AGY bridged session rejects atomically without writing .ack.json
+    const ackBefore = readAckMap(repo);
+    const blockedAgy = runCli(["spec", "ack", "frontend/ui.md", "backend/api.md"], {
+      TLX_SESSION_ID: "agy-sess-1",
+    });
+    assert.notEqual(blockedAgy.status, 0);
+    assert.match(blockedAgy.stderr, /Blocked silent ack/);
+    assert.match(blockedAgy.stderr, /\.trellis\/spec\/backend\/api\.md/);
+    assert.match(blockedAgy.stderr, /src\/api\/routes\/user\.ts/);
+    assert.doesNotMatch(blockedAgy.stderr, /edit.*spec.*unlock/i);
+    assert.deepEqual(readAckMap(repo), ackBefore);
+
+    // 5. Codex bridged session in default repo (no .codex/hooks.json) also blocks silent stale ack
+    assert.equal(fs.existsSync(path.join(repo, ".codex/hooks.json")), false);
+    const blockedCodex = runCli(["spec", "ack", "backend/api.md"], {
+      CODEX_THREAD_ID: "codex-thread-99",
+    });
+    assert.notEqual(blockedCodex.status, 0);
+    assert.match(blockedCodex.stderr, /Blocked silent ack/);
+    assert.deepEqual(readAckMap(repo), ackBefore);
+
+    // 6. Modified Spec ack succeeds under bridged session
+    const modifiedAck = runCli(["spec", "ack", "frontend/ui.md"], { TLX_SESSION_ID: "agy-sess-1" });
+    assert.equal(modifiedAck.status, 0, modifiedAck.stderr);
+
+    // 7. Standalone human terminal (including explicit --session) succeeds on unchanged stale Spec
+    const humanAck = runCli(["spec", "ack", "backend/api.md", "--session", "manual-terminal"]);
+    assert.equal(humanAck.status, 0, humanAck.stderr);
+    assert.equal(checkSpecs(repo).stale.length, 0);
+    assert.equal(checkSpecs(repo).unacked.length, 0);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("getChangedFilesSince aligns with merge-base on diverged branches without leaking sibling branch files", () => {
+  const repo = makeGitRepo();
+  try {
+    const defaultBranch = git(repo, "rev-parse", "--abbrev-ref", "HEAD");
+    git(repo, "checkout", "-b", "feature/slice");
+    fs.writeFileSync(path.join(repo, "src/api/routes/feature.ts"), "export const feature = 1;\n", "utf8");
+    git(repo, "add", "src/api/routes/feature.ts");
+    git(repo, "commit", "-m", "feature commit");
+
+    git(repo, "checkout", defaultBranch);
+    fs.writeFileSync(path.join(repo, "src/api/routes/sibling.ts"), "export const sibling = 1;\n", "utf8");
+    git(repo, "add", "src/api/routes/sibling.ts");
+    git(repo, "commit", "-m", "sibling commit");
+    const siblingHead = git(repo, "rev-parse", "HEAD");
+
+    git(repo, "checkout", "feature/slice");
+    const changed = getChangedFilesSince(repo, siblingHead);
+    assert.deepEqual(changed, ["src/api/routes/feature.ts"]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

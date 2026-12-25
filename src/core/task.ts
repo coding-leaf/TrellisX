@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isTestFilePath } from "./diff-tests.js";
-import { getHeadCommit, isGitRepo } from "./git.js";
+import { filterRiskyModifiedTests, isTestFilePath, scanTestDiff } from "./diff-tests.js";
+import { getHeadCommit, isGitRepo, resolveGitCommit } from "./git.js";
 import { parseApprovedGovernancePaths } from "./governance.js";
 import { DIR_TRELLIS, readJson, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
+import { checkSpecs } from "./spec.js";
 import {
   assertPlanTurnReadyForStart,
   generateTaskInstanceId,
@@ -570,12 +571,70 @@ function resolveArchiveDest(archiveRoot: string, baseDirName: string): { destNam
   return { destName: candidate, destAbs: path.join(archiveRoot, candidate) };
 }
 
+function collectArchiveAuditWarnings(repoRoot: string, record: TaskRecord): string[] {
+  const warnings: string[] = [];
+  const cli = repoCliCommand(repoRoot);
+
+  // 1. Spec staleness / unacked audit (works in both git and non-git repos; Fail-Open)
+  try {
+    const specRes = checkSpecs(repoRoot);
+    if (specRes.stale.length > 0) {
+      const staleList = specRes.stale.map((entry) => entry.spec).join(", ");
+      warnings.push(
+        `🟡 Stale Spec(s) detected: ${staleList}. Verify whether external contracts or gotchas changed (run \`${cli} spec check\` for details).`,
+      );
+    }
+    if (specRes.unacked.length > 0) {
+      const unackedList = specRes.unacked.map((entry) => `${entry.spec} (${entry.reason})`).join(", ");
+      const ackTargets = specRes.unacked.map((entry) => entry.spec).join(" ");
+      warnings.push(
+        `🟡 Unacked Spec(s) detected: ${unackedList}. Run \`${cli} spec ack ${ackTargets}\` before pushing so strict CI checks pass.`,
+      );
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`🟡 Spec audit skipped due to unexpected error: ${msg}`);
+  }
+
+  // 2. Test assertion modification/deletion audit (Fail-Open; neutral factual notice)
+  try {
+    if (!isGitRepo(repoRoot)) {
+      warnings.push("🟡 Not a git repository; skipped git-based test diff audit.");
+    } else {
+      const rawBase = record.baseCommit ?? null;
+      const resolvedBase = rawBase ? resolveGitCommit(repoRoot, rawBase) : null;
+      if (!rawBase || !resolvedBase) {
+        const reason = rawBase
+          ? `baseCommit ${rawBase.slice(0, 8)} is not resolvable (rebased/amended)`
+          : "task has no recorded baseCommit";
+        warnings.push(`🟡 Skipped git-based test diff audit: ${reason}.`);
+      } else {
+        const diffRes = scanTestDiff(repoRoot, resolvedBase);
+        const riskyTests = filterRiskyModifiedTests(diffRes);
+        if (riskyTests.length > 0) {
+          const fileList = riskyTests
+            .map((item) => (item.deletedEntireFile ? `${item.file} [DELETED]` : item.file))
+            .join(", ");
+          warnings.push(
+            `🟡 Existing test assertions were modified or deleted (${fileList}). Confirm each change is an equivalent contract-evolution migration (run \`${cli} diff-tests --base ${resolvedBase.slice(0, 8)}\` to inspect).`,
+          );
+        }
+      }
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`🟡 Test diff audit skipped due to unexpected error: ${msg}`);
+  }
+
+  return warnings;
+}
+
 export function archiveTask(
   repoRoot: string,
   slugOrDir?: string,
   sessionId?: string,
   owner?: string,
-): { archivedRelDir: string; indexRelPath: string; record: TaskRecord } {
+): { archivedRelDir: string; indexRelPath: string; record: TaskRecord; warnings: string[] } {
   const found = resolveActiveTask(repoRoot, slugOrDir, sessionId, owner);
   if (!found) {
     throw new Error(
@@ -584,6 +643,9 @@ export function archiveTask(
         : "No active task in this session. Pass a slug to archive.",
     );
   }
+
+  const warnings =
+    found.record.status === "building" ? collectArchiveAuditWarnings(repoRoot, found.record) : [];
 
   const archiveOwner = found.record.owner || resolveUser(repoRoot, owner).user;
   const archiveRoot = path.join(tasksRootDir(repoRoot), "archive", archiveOwner);
@@ -629,5 +691,6 @@ export function archiveTask(
     archivedRelDir: toPosix(path.relative(repoRoot, destAbs)),
     indexRelPath: toPosix(path.relative(repoRoot, indexAbs)),
     record: found.record,
+    warnings,
   };
 }

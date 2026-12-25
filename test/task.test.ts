@@ -13,6 +13,7 @@ import {
 import { initProject } from "../src/core/init.js";
 import { isPathInside, relPosix } from "../src/core/paths.js";
 import { bindSessionToTask } from "../src/core/session.js";
+import { ackSpecs } from "../src/core/spec.js";
 import {
   analyzePlanScope,
   archiveTask,
@@ -745,5 +746,181 @@ test("CLI task archive prints a non-blocking Spec tip for multi-area 0-spec slic
   } finally {
     fs.rmSync(gitRepo, { recursive: true, force: true });
     fs.rmSync(nonGitRepo, { recursive: true, force: true });
+  }
+});
+
+test("archiveTask emits deterministic Fail-Open audit warnings for building tasks and skips audit for planning drafts", (t) => {
+  const gitRepo = makeTempRepo(true);
+  const nonGitRepo = makeTempRepo(false);
+  try {
+    // Seed gitRepo with two watched specs + an existing test file
+    fs.mkdirSync(path.join(gitRepo, ".trellis/spec"), { recursive: true });
+    fs.mkdirSync(path.join(gitRepo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(gitRepo, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(gitRepo, ".trellis/spec/core.md"),
+      "---\ncovers:\n  - src/core.ts\n---\n# Core Spec\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(gitRepo, ".trellis/spec/auth.md"),
+      "---\ncovers:\n  - src/auth.ts\n---\n# Auth Spec\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(gitRepo, "src/core.ts"), "export const core = 1;\n", "utf8");
+    fs.writeFileSync(path.join(gitRepo, "src/auth.ts"), "export const auth = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(gitRepo, "test/core.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\nassert.equal(2, 2);\n',
+      "utf8",
+    );
+    ackSpecs(gitRepo, ["core.md", "auth.md"]);
+    execFileSync("git", ["add", "."], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "seed specs and test"], { cwd: gitRepo, stdio: "ignore" });
+
+    // 1. Planning draft skips audit completely even when stale spec and test edits exist
+    const draft = createTask(gitRepo, "planning-draft", "Draft", "sess-draft");
+    fs.writeFileSync(path.join(gitRepo, "src/core.ts"), "export const core = 2;\n", "utf8");
+    fs.writeFileSync(
+      path.join(gitRepo, "test/core.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\n',
+      "utf8",
+    );
+    const archivedDraft = archiveTask(gitRepo, draft.record.slug, "sess-draft");
+    assert.deepEqual(archivedDraft.warnings, []);
+
+    // 2. Building task surfaces stale spec, unacked spec-modified, and neutral modified-test warning
+    execFileSync("git", ["checkout", "--", "src/core.ts", "test/core.test.ts"], { cwd: gitRepo, stdio: "ignore" });
+    const buildTask = createTask(gitRepo, "build-audit", "Build Audit", "sess-build");
+    fs.writeFileSync(path.join(buildTask.absDir, "plan.md"), "# Plan: Build Audit\n\nFilled.\n", "utf8");
+    startTask(gitRepo, "build-audit", { sessionId: "sess-build" });
+
+    fs.writeFileSync(path.join(gitRepo, "src/core.ts"), "export const core = 3;\n", "utf8");
+    fs.appendFileSync(path.join(gitRepo, ".trellis/spec/auth.md"), "\n- updated auth contract\n", "utf8");
+    fs.writeFileSync(
+      path.join(gitRepo, "test/core.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\n',
+      "utf8",
+    );
+
+    const archivedBuild = archiveTask(gitRepo, "build-audit", "sess-build");
+    assert.equal(archivedBuild.record.status, "archived");
+    assert.equal(archivedBuild.warnings.length, 3);
+    assert.match(archivedBuild.warnings[0], /🟡 Stale Spec\(s\) detected: \.trellis\/spec\/core\.md/);
+    assert.doesNotMatch(archivedBuild.warnings[0], /\bspec ack\b/);
+    assert.match(archivedBuild.warnings[1], /🟡 Unacked Spec\(s\) detected: \.trellis\/spec\/auth\.md \(spec-modified\)/);
+    assert.match(archivedBuild.warnings[2], /🟡 Existing test assertions were modified or deleted \(test\/core\.test\.ts\)/);
+    assert.doesNotMatch(archivedBuild.warnings[2], /unreviewed|未复核/i);
+
+    // 3. Invalid/rebased baseCommit skips diff audit gracefully while STILL running checkSpecs (missing-ack)
+    execFileSync("git", ["checkout", "--", "."], { cwd: gitRepo, stdio: "ignore" });
+    fs.writeFileSync(
+      path.join(gitRepo, ".trellis/spec/new-unacked.md"),
+      "---\ncovers:\n  - src/core.ts\n---\n# Unacked\n",
+      "utf8",
+    );
+    const badBaseTask = createTask(gitRepo, "bad-base", "Bad Base", "sess-bad");
+    fs.writeFileSync(path.join(badBaseTask.absDir, "plan.md"), "# Plan: Bad Base\n\nFilled.\n", "utf8");
+    startTask(gitRepo, "bad-base", { sessionId: "sess-bad" });
+    const badTaskJsonPath = path.join(badBaseTask.absDir, "task.json");
+    const badJson = JSON.parse(fs.readFileSync(badTaskJsonPath, "utf8")) as Record<string, unknown>;
+    badJson.baseCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    fs.writeFileSync(badTaskJsonPath, JSON.stringify(badJson, null, 2), "utf8");
+
+    const archivedBadBase = archiveTask(gitRepo, "bad-base", "sess-bad");
+    assert.equal(archivedBadBase.record.status, "archived");
+    assert.ok(archivedBadBase.warnings.some((w) => /missing-ack/.test(w)));
+    assert.ok(archivedBadBase.warnings.some((w) => /Skipped git-based test diff audit: baseCommit deadbeef/.test(w)));
+
+    // 4. Non-git repo building task still runs checkSpecs (content-hash stale) and notes non-git diff skip
+    fs.mkdirSync(path.join(nonGitRepo, ".trellis/spec"), { recursive: true });
+    fs.mkdirSync(path.join(nonGitRepo, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(nonGitRepo, ".trellis/spec/app.md"),
+      "---\ncovers:\n  - src/app.ts\n---\n# App\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(nonGitRepo, "src/app.ts"), "export const app = 1;\n", "utf8");
+    ackSpecs(nonGitRepo, ["app.md"]);
+    const ngBuild = createTask(nonGitRepo, "ng-build", "NG Build", "sess-ng");
+    fs.writeFileSync(path.join(ngBuild.absDir, "plan.md"), "# Plan: NG Build\n\nFilled.\n", "utf8");
+    startTask(nonGitRepo, "ng-build", { sessionId: "sess-ng" });
+    fs.writeFileSync(path.join(nonGitRepo, "src/app.ts"), "export const app = 2;\n", "utf8");
+
+    const archivedNg = archiveTask(nonGitRepo, "ng-build", "sess-ng");
+    assert.equal(archivedNg.record.status, "archived");
+    assert.ok(archivedNg.warnings.some((w) => /Stale Spec\(s\) detected: \.trellis\/spec\/app\.md/.test(w)));
+    assert.ok(archivedNg.warnings.some((w) => /Not a git repository; skipped git-based test diff audit/.test(w)));
+
+    // 5. Fail-Open: unexpected Spec I/O error inside audit never blocks archiving
+    const failOpenTask = createTask(nonGitRepo, "fail-open", "Fail Open", "sess-fo");
+    fs.writeFileSync(path.join(failOpenTask.absDir, "plan.md"), "# Plan: Fail Open\n\nFilled.\n", "utf8");
+    startTask(nonGitRepo, "fail-open", { sessionId: "sess-fo" });
+    const origReadFileSync = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", ((filePath: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (typeof filePath === "string" && filePath.replace(/\\/g, "/").endsWith(".trellis/spec/app.md")) {
+        throw new Error("simulated EACCES on spec");
+      }
+      return (origReadFileSync as (...args: unknown[]) => unknown)(filePath, ...rest);
+    }) as typeof fs.readFileSync);
+
+    const archivedFailOpen = archiveTask(nonGitRepo, "fail-open", "sess-fo");
+    assert.equal(archivedFailOpen.record.status, "archived");
+    assert.ok(archivedFailOpen.warnings.some((w) => /Spec audit skipped due to unexpected error: simulated EACCES/.test(w)));
+  } finally {
+    t.mock.restoreAll();
+    fs.rmSync(gitRepo, { recursive: true, force: true });
+    fs.rmSync(nonGitRepo, { recursive: true, force: true });
+  }
+});
+
+test("CLI task archive prints Audit: lines for building task warnings", () => {
+  const repo = makeTempRepo(true);
+  const cliPath = path.resolve(process.cwd(), "dist-test", "src", "cli.js");
+  const standaloneEnv = { ...process.env };
+  delete standaloneEnv.TLX_SESSION_ID;
+  delete standaloneEnv.CODEX_THREAD_ID;
+
+  try {
+    fs.mkdirSync(path.join(repo, ".trellis/spec"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/api.md"),
+      "---\ncovers:\n  - src/api.ts\n---\n# API\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(repo, "src/api.ts"), "export const a = 1;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, "test/api.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\nassert.equal(2, 2);\n',
+      "utf8",
+    );
+    ackSpecs(repo, ["api.md"]);
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "baseline"], { cwd: repo, stdio: "ignore" });
+
+    const created = createTask(repo, "cli-audit", "CLI Audit", "sess-cli");
+    fs.writeFileSync(path.join(created.absDir, "plan.md"), "# Plan: CLI Audit\n\nFilled.\n", "utf8");
+    startTask(repo, "cli-audit", { sessionId: "sess-cli" });
+
+    fs.writeFileSync(path.join(repo, "src/api.ts"), "export const a = 2;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repo, "test/api.test.ts"),
+      'import assert from "node:assert/strict";\nassert.equal(1, 1);\n',
+      "utf8",
+    );
+
+    const out = execFileSync(process.execPath, [cliPath, "task", "archive", "cli-audit"], {
+      cwd: repo,
+      env: standaloneEnv,
+      encoding: "utf8",
+    });
+    assert.match(out, /^Archived:/m);
+    assert.match(out, /^Index updated:/m);
+    assert.match(out, /^Audit: 🟡 Stale Spec\(s\) detected: \.trellis\/spec\/api\.md/m);
+    assert.match(out, /^Audit: 🟡 Existing test assertions were modified or deleted \(test\/api\.test\.ts\)/m);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

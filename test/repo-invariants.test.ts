@@ -6,6 +6,7 @@ import test from "node:test";
 import ts from "typescript";
 import { BOOLEAN_FLAGS, parseFlags, SHORT_BOOLEAN_FLAGS, VALUE_FLAGS } from "../src/core/flags.js";
 import { initProject } from "../src/core/init.js";
+import { resolveBridgedAgentSessionId, resolveBridgedAgySessionId } from "../src/core/session.js";
 import { archiveTask, createTask, startTask } from "../src/core/task.js";
 import { runAgyHook } from "../src/hooks/agy.js";
 import { AGY_PRE_TOOL_USE_MATCHER, CORE_SKILLS, TEMPLATE_AGY_HOOKS_JSON } from "../src/templates/content.js";
@@ -504,4 +505,53 @@ test("repo invariant: .agents/skills/tlx-*/SKILL.md stays in exact sync with COR
       `.agents/skills/${skillName}/SKILL.md diverges from CORE_SKILLS["${skillName}"] in src/templates/content.ts`,
     );
   }
+});
+
+test("repo invariant: bridged session boundary separates AGY-only task start gate from cross-host spec ack gate", () => {
+  const prevTlx = process.env.TLX_SESSION_ID;
+  const prevCodex = process.env.CODEX_THREAD_ID;
+  try {
+    // 1. Behavioral contract: AGY-only resolver ignores CODEX_THREAD_ID; cross-host resolver recognizes both and skips "default"
+    delete process.env.TLX_SESSION_ID;
+    process.env.CODEX_THREAD_ID = "codex-thread-check";
+    assert.equal(resolveBridgedAgySessionId(), null);
+    assert.equal(resolveBridgedAgentSessionId(), "codex-thread-check");
+
+    process.env.TLX_SESSION_ID = "default";
+    assert.equal(resolveBridgedAgySessionId(), null);
+    assert.equal(resolveBridgedAgentSessionId(), "codex-thread-check");
+
+    process.env.TLX_SESSION_ID = "agy-session-check";
+    assert.equal(resolveBridgedAgySessionId(), "agy-session-check");
+    assert.equal(resolveBridgedAgentSessionId(), "agy-session-check");
+
+    delete process.env.TLX_SESSION_ID;
+    delete process.env.CODEX_THREAD_ID;
+    assert.equal(resolveBridgedAgySessionId(), null);
+    assert.equal(resolveBridgedAgentSessionId(), null);
+  } finally {
+    if (prevTlx === undefined) delete process.env.TLX_SESSION_ID;
+    else process.env.TLX_SESSION_ID = prevTlx;
+    if (prevCodex === undefined) delete process.env.CODEX_THREAD_ID;
+    else process.env.CODEX_THREAD_ID = prevCodex;
+  }
+
+  // 2. Wiring contract in src/cli.ts: task start MUST keep AGY-only resolver (Codex lacks turnPlanSnapshot),
+  // while spec ack MUST use cross-host agent resolver.
+  const cliSource = stripCommentsTs(path.join(REPO_ROOT, "src/cli.ts"));
+  assert.match(
+    cliSource,
+    /bridgedSessionId:\s*resolveBridgedAgySessionId\(\)\s*\?\?\s*undefined/,
+    "src/cli.ts task start must use resolveBridgedAgySessionId() so Codex task start is never locked out",
+  );
+  assert.doesNotMatch(
+    cliSource,
+    /bridgedSessionId:\s*resolveBridgedAgentSessionId\(\)/,
+    "src/cli.ts task start must never wire resolveBridgedAgentSessionId()",
+  );
+  assert.match(
+    cliSource,
+    /resolveBridgedAgentSessionId\(\)[\s\S]{0,180}ackSpecs\([\s\S]{0,120}requireSpecChanged:/,
+    "src/cli.ts spec ack must wire resolveBridgedAgentSessionId() into requireSpecChanged",
+  );
 });
