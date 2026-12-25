@@ -8,7 +8,7 @@ import { getGitRepoRoot, isGitRepo, resolveGitCommit } from "./core/git.js";
 import { initProject } from "./core/init.js";
 import { findRepoRoot, REPO_CLI_CMD, repoCliCommand } from "./core/paths.js";
 import { resolveBridgedAgySessionId, resolveCliSession } from "./core/session.js";
-import { ackSpecs, checkSpecs, matchSpecs } from "./core/spec.js";
+import { ackSpecs, checkSpecs, findArchiveSpecTipAreas, matchSpecs } from "./core/spec.js";
 import {
   archiveTask,
   createTask,
@@ -391,6 +391,13 @@ function main(): void {
       const archived = archiveTask(repoRoot, positional[0], sessionId, explicitUser);
       console.log(`Archived: ${archived.archivedRelDir}`);
       console.log(`Index updated: ${archived.indexRelPath}`);
+      const tipAreas = findArchiveSpecTipAreas(repoRoot, archived.record.baseCommit);
+      if (tipAreas.length > 0) {
+        const preview = tipAreas.slice(0, 4).join(", ") + (tipAreas.length > 4 ? ", ..." : "");
+        console.log(
+          `Tip: Changed areas without a covering Spec: ${preview}. If this slice settled cross-module contracts or non-obvious gotchas, draft a thin .trellis/spec/<domain>.md via tlx-distill after user confirmation.`,
+        );
+      }
       return;
     }
 

@@ -590,3 +590,59 @@ test("startTask enforces turn snapshot only for bridged Antigravity sessions; st
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("CLI task archive prints a non-blocking Spec tip for multi-area 0-spec slices and stays silent for single-area or non-git repos", () => {
+  const gitRepo = makeTempRepo(true);
+  const nonGitRepo = makeTempRepo(false);
+  try {
+    const cliPath = path.resolve(process.cwd(), "dist/cli.js");
+    const standaloneEnv = { ...process.env };
+    delete standaloneEnv.TLX_SESSION_ID;
+    delete standaloneEnv.CODEX_THREAD_ID;
+
+    // 1. Non-git repo: archives cleanly with no Tip
+    const ng = createTask(nonGitRepo, "ng-task", "NG Task", "s-ng");
+    fs.writeFileSync(path.join(ng.absDir, "plan.md"), "# Plan: NG\n\nDone.\n", "utf8");
+    const ngOut = execFileSync(process.execPath, [cliPath, "task", "archive", "ng-task"], {
+      cwd: nonGitRepo,
+      env: standaloneEnv,
+      encoding: "utf8",
+    });
+    assert.match(ngOut, /Archived:/);
+    assert.doesNotMatch(ngOut, /^Tip:/m);
+
+    // 2. Git 0-Spec repo, single-dir change: archives cleanly with no Tip
+    const t1 = createTask(gitRepo, "single-area", "Single Area", "s-1");
+    fs.mkdirSync(path.join(gitRepo, "server/app"), { recursive: true });
+    fs.writeFileSync(path.join(gitRepo, "server/app/a.py"), "a = 1\n", "utf8");
+    const singleOut = execFileSync(process.execPath, [cliPath, "task", "archive", "single-area"], {
+      cwd: gitRepo,
+      env: standaloneEnv,
+      encoding: "utf8",
+    });
+    assert.match(singleOut, /Archived:/);
+    assert.doesNotMatch(singleOut, /^Tip:/m);
+    assert.ok(t1.record.baseCommit);
+
+    // 3. Git 0-Spec repo, multi-area change committed since task baseCommit: prints 1-line Tip
+    execFileSync("git", ["add", "."], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "baseline"], { cwd: gitRepo, stdio: "ignore" });
+    createTask(gitRepo, "cross-area", "Cross Area", "s-2");
+    fs.mkdirSync(path.join(gitRepo, "android/app"), { recursive: true });
+    fs.writeFileSync(path.join(gitRepo, "android/app/Ui.kt"), "val ui = 1\n", "utf8");
+    fs.writeFileSync(path.join(gitRepo, "server/app/a.py"), "a = 2\n", "utf8");
+    execFileSync("git", ["add", "android/app/Ui.kt", "server/app/a.py"], { cwd: gitRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "cross-module slice"], { cwd: gitRepo, stdio: "ignore" });
+
+    const multiOut = execFileSync(process.execPath, [cliPath, "task", "archive", "cross-area"], {
+      cwd: gitRepo,
+      env: standaloneEnv,
+      encoding: "utf8",
+    });
+    assert.match(multiOut, /Archived:/);
+    assert.match(multiOut, /^Tip: Changed areas without a covering Spec: android\/app\/, server\/app\/\. .*tlx-distill/m);
+  } finally {
+    fs.rmSync(gitRepo, { recursive: true, force: true });
+    fs.rmSync(nonGitRepo, { recursive: true, force: true });
+  }
+});

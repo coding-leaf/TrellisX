@@ -15,3 +15,4 @@
 | 2026-12-24 | agy-hook-authorization | 第三片 · 反重力聊天批准送审版本 | [delivery.md](2026-12-24-agy-hook-authorization/delivery.md) |
 | 2026-12-25 | approval-source-probe | 第四片 · 验证 Manual 开工批准的来源 | [delivery.md](2026-12-25-approval-source-probe/delivery.md) |
 | 2026-12-25 | swarm-plan-gate | Desktop 中防止 Swarm 同轮跳过计划审阅 | [delivery.md](2026-12-25-swarm-plan-gate/delivery.md) |
+| 2026-12-25 | spec-on-demand | Spec 按需浮出与正面 Skill 收口 | [plan.md](2026-12-25-spec-on-demand/plan.md) |

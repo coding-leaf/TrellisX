@@ -7,6 +7,7 @@ import {
   getWorkingTreeChangedFiles,
   isGitRepo,
   listTrackedAndUntrackedFiles,
+  resolveGitCommit,
 } from "./git.js";
 import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
 import { DIR_TRELLIS, readJson, relPosix, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
@@ -61,6 +62,7 @@ const IGNORED_UNMAPPED_PREFIXES = [
   ".agent/",
   ".agents/",
   ".codebuddy/",
+  ".codex/",
   ".claude/",
   ".cursor/",
   ".git/",
@@ -404,6 +406,42 @@ function deriveModuleArea(relFile: string): string | null {
   return `${dir}/`;
 }
 
+function collectUncoveredAreas(changedFiles: string[], scopedSpecs: SpecDoc[]): string[] {
+  const unmappedSet = new Set<string>();
+  for (const f of changedFiles) {
+    const area = deriveModuleArea(f);
+    if (!area) continue;
+    const covered = scopedSpecs.some(
+      (s) => matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)),
+    );
+    if (!covered) {
+      unmappedSet.add(area);
+    }
+  }
+  return Array.from(unmappedSet).sort();
+}
+
+export function findArchiveSpecTipAreas(repoRoot: string, baseCommit?: string | null): string[] {
+  try {
+    if (!isGitRepo(repoRoot)) return [];
+    const resolvedBase = baseCommit ? resolveGitCommit(repoRoot, baseCommit) : null;
+    const changed = resolvedBase
+      ? getChangedFilesSince(repoRoot, resolvedBase)
+      : getWorkingTreeChangedFiles(repoRoot);
+    if (changed.length === 0) return [];
+
+    const specs = discoverSpecs(repoRoot);
+    const scopedSpecs = specs.filter((s) => s.covers.length > 0);
+    const uncovered = collectUncoveredAreas(changed, scopedSpecs);
+    if (scopedSpecs.length === 0) {
+      return uncovered.length >= 2 ? uncovered : [];
+    }
+    return uncovered;
+  } catch {
+    return [];
+  }
+}
+
 function diffFileHashMaps(prev: Record<string, string>, curr: Record<string, string>): string[] {
   const changed = new Set<string>();
   for (const [f, h] of Object.entries(curr)) {
@@ -504,27 +542,18 @@ export function checkSpecs(repoRoot: string, options: { baseCommit?: string | nu
     }
   }
 
-  const unmappedSet = new Set<string>();
+  let unmappedAreas: string[] = [];
   if (gitAvailable) {
     const recentChanged = options.baseCommit
       ? getChangedFilesSince(repoRoot, options.baseCommit)
       : getWorkingTreeChangedFiles(repoRoot);
-    for (const f of recentChanged) {
-      const area = deriveModuleArea(f);
-      if (!area) continue;
-      const covered = scopedSpecs.some(
-        (s) => matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)),
-      );
-      if (!covered) {
-        unmappedSet.add(area);
-      }
-    }
+    unmappedAreas = collectUncoveredAreas(recentChanged, scopedSpecs);
   }
 
   return {
     stale,
     unacked,
-    unmappedAreas: Array.from(unmappedSet).sort(),
+    unmappedAreas,
     checkedCount: watchedSpecs.length,
     routeOnlySpecs,
     globalSpecs,

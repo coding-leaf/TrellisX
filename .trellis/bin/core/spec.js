@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getChangedFilesSince, getFileLastCommit, getWorkingTreeChangedFiles, isGitRepo, listTrackedAndUntrackedFiles, } from "./git.js";
+import { getChangedFilesSince, getFileLastCommit, getWorkingTreeChangedFiles, isGitRepo, listTrackedAndUntrackedFiles, resolveGitCommit, } from "./git.js";
 import { isTargetIgnored, matchesAnyGlob, patternIntersectsTarget } from "./glob.js";
 import { DIR_TRELLIS, readJson, relPosix, repoCliCommand, toPosix, writeJsonAtomic } from "./paths.js";
 const ACK_REL_PATH = `${DIR_TRELLIS}/spec/.ack.json`;
@@ -10,6 +10,7 @@ const IGNORED_UNMAPPED_PREFIXES = [
     ".agent/",
     ".agents/",
     ".codebuddy/",
+    ".codex/",
     ".claude/",
     ".cursor/",
     ".git/",
@@ -346,6 +347,41 @@ function deriveModuleArea(relFile) {
     }
     return `${dir}/`;
 }
+function collectUncoveredAreas(changedFiles, scopedSpecs) {
+    const unmappedSet = new Set();
+    for (const f of changedFiles) {
+        const area = deriveModuleArea(f);
+        if (!area)
+            continue;
+        const covered = scopedSpecs.some((s) => matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)));
+        if (!covered) {
+            unmappedSet.add(area);
+        }
+    }
+    return Array.from(unmappedSet).sort();
+}
+export function findArchiveSpecTipAreas(repoRoot, baseCommit) {
+    try {
+        if (!isGitRepo(repoRoot))
+            return [];
+        const resolvedBase = baseCommit ? resolveGitCommit(repoRoot, baseCommit) : null;
+        const changed = resolvedBase
+            ? getChangedFilesSince(repoRoot, resolvedBase)
+            : getWorkingTreeChangedFiles(repoRoot);
+        if (changed.length === 0)
+            return [];
+        const specs = discoverSpecs(repoRoot);
+        const scopedSpecs = specs.filter((s) => s.covers.length > 0);
+        const uncovered = collectUncoveredAreas(changed, scopedSpecs);
+        if (scopedSpecs.length === 0) {
+            return uncovered.length >= 2 ? uncovered : [];
+        }
+        return uncovered;
+    }
+    catch {
+        return [];
+    }
+}
 function diffFileHashMaps(prev, curr) {
     const changed = new Set();
     for (const [f, h] of Object.entries(curr)) {
@@ -442,25 +478,17 @@ export function checkSpecs(repoRoot, options = {}) {
             });
         }
     }
-    const unmappedSet = new Set();
+    let unmappedAreas = [];
     if (gitAvailable) {
         const recentChanged = options.baseCommit
             ? getChangedFilesSince(repoRoot, options.baseCommit)
             : getWorkingTreeChangedFiles(repoRoot);
-        for (const f of recentChanged) {
-            const area = deriveModuleArea(f);
-            if (!area)
-                continue;
-            const covered = scopedSpecs.some((s) => matchesAnyGlob(f, s.covers) && !(s.ignore.length > 0 && matchesAnyGlob(f, s.ignore)));
-            if (!covered) {
-                unmappedSet.add(area);
-            }
-        }
+        unmappedAreas = collectUncoveredAreas(recentChanged, scopedSpecs);
     }
     return {
         stale,
         unacked,
-        unmappedAreas: Array.from(unmappedSet).sort(),
+        unmappedAreas,
         checkedCount: watchedSpecs.length,
         routeOnlySpecs,
         globalSpecs,

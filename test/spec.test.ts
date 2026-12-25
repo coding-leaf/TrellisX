@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { isTargetIgnored, matchesGlob, patternIntersectsTarget } from "../src/core/glob.js";
 import { initProject } from "../src/core/init.js";
-import { ackSpec, ackSpecs, checkSpecs, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
+import { ackSpec, ackSpecs, checkSpecs, findArchiveSpecTipAreas, matchSpecs, parseSpecFrontmatter, readAckMap } from "../src/core/spec.js";
 import { createTask } from "../src/core/task.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -383,5 +383,72 @@ test("spec check --strict fails on unacked, modified-without-reack, and stale wa
     assert.equal(strictReacked.status, 0);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("findArchiveSpecTipAreas emits uncovered areas for 0-spec multi-area slices and scoped-spec repos while keeping checkSpecs O(1) silent", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-spec-tip-"));
+  const nonGitRepo = fs.mkdtempSync(path.join(os.tmpdir(), "tlx-spec-tip-nongit-"));
+  try {
+    initProject(nonGitRepo);
+    assert.deepEqual(findArchiveSpecTipAreas(nonGitRepo, null), []);
+
+    git(repo, "init");
+    git(repo, "config", "user.email", "test@example.com");
+    git(repo, "config", "user.name", "Test User");
+    initProject(repo);
+    fs.mkdirSync(path.join(repo, "android/app"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "server/app"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "android/app/Main.kt"), "fun main() {}\n", "utf8");
+    fs.writeFileSync(path.join(repo, "server/app/main.py"), "x = 1\n", "utf8");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "initial");
+    const baseSha = git(repo, "rev-parse", "HEAD");
+
+    // 1. 0-Spec repo: single-dir + root docs + .codex/ stay silent
+    fs.writeFileSync(path.join(repo, "README.md"), "# Doc\n", "utf8");
+    fs.mkdirSync(path.join(repo, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".codex/hooks.json"), "{}\n", "utf8");
+    fs.writeFileSync(path.join(repo, "android/app/Main.kt"), "fun main() { println(1) }\n", "utf8");
+    assert.deepEqual(findArchiveSpecTipAreas(repo, baseSha), []);
+    assert.deepEqual(checkSpecs(repo, { baseCommit: baseSha }).unmappedAreas, []);
+
+    // 2. 0-Spec repo: changes across >=2 module areas surface tip areas (both working tree and committed)
+    fs.writeFileSync(path.join(repo, "server/app/main.py"), "x = 2\n", "utf8");
+    assert.deepEqual(findArchiveSpecTipAreas(repo, baseSha), ["android/app/", "server/app/"]);
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "cross-module change");
+    assert.deepEqual(findArchiveSpecTipAreas(repo, baseSha), ["android/app/", "server/app/"]);
+    // checkSpecs still short-circuits with empty unmappedAreas when 0 specs exist
+    assert.deepEqual(checkSpecs(repo, { baseCommit: baseSha }).unmappedAreas, []);
+
+    // 3. Invalid baseCommit gracefully falls back to working tree without throwing
+    fs.writeFileSync(path.join(repo, "android/app/Main.kt"), "fun main() { println(11) }\n", "utf8");
+    fs.writeFileSync(path.join(repo, "server/app/main.py"), "x = 11\n", "utf8");
+    assert.deepEqual(
+      findArchiveSpecTipAreas(repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+      ["android/app/", "server/app/"],
+    );
+    git(repo, "checkout", "--", "android/app/Main.kt", "server/app/main.py");
+
+    // 4. Scoped Spec repo: covered area silent, uncovered single area surfaced
+    fs.mkdirSync(path.join(repo, ".trellis/spec"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".trellis/spec/android.md"),
+      "---\ncovers:\n  - android/**\n---\n# Android Spec\n",
+      "utf8",
+    );
+    git(repo, "add", ".trellis/spec/android.md");
+    git(repo, "commit", "-m", "add android spec");
+    const baseAfterSpec = git(repo, "rev-parse", "HEAD");
+
+    fs.writeFileSync(path.join(repo, "android/app/Main.kt"), "fun main() { println(2) }\n", "utf8");
+    assert.deepEqual(findArchiveSpecTipAreas(repo, baseAfterSpec), []);
+
+    fs.writeFileSync(path.join(repo, "server/app/main.py"), "x = 3\n", "utf8");
+    assert.deepEqual(findArchiveSpecTipAreas(repo, baseAfterSpec), ["server/app/"]);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(nonGitRepo, { recursive: true, force: true });
   }
 });
