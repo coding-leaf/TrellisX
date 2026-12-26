@@ -68,13 +68,14 @@ Usage:
       Check stale Specs via watch: (fallback covers:) content hash / git fallback + unmapped areas.
       With --strict (CI), exits non-zero if any watched Spec is stale, unacked, or modified without re-ack.
   tlx spec ack <spec-path> [spec-path...]
-      Record normalized watch: (fallback covers:) hashes in .trellis/spec/.ack.json (works before commit)
+      Record normalized watch: (fallback covers:) hashes in .trellis/spec/.ack.json (works before commit;
+      bridged AI sessions cannot ack a stale Spec without editing its body — do not pad filler text on pure refactors, let the user ack in a standalone terminal)
 
 Frontmatter format (.trellis/spec/<domain>.md):
   ---
-  covers:                 # routing globs for \`tlx spec match\` (omit for global cross-cutting Spec)
+  covers:                 # wide routing globs for \`tlx spec match\` (include consumers/impls that must read this Spec; omit for global cross-cutting Spec)
     - src/api/**/*.{ts,tsx}
-  watch:                  # optional staleness globs (default: covers; use \`watch: []\` for route-only decisions/ADR without ack)
+  watch:                  # narrow staleness globs for contract/schema sources only (omit -> defaults to covers; keep pure consumers/impls out of watch; use \`watch: []\` for route-only decisions/ADR)
     - src/api/types.ts
   ignore:                 # optional exclusions
     - "**/*.test.ts"

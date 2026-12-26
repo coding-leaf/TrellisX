@@ -163,7 +163,10 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.match(refreshedPlanSkill, /后续切片通过新一轮 `task create` 与 `plan\.md` 开启独立闭环/);
     assert.match(refreshedPlanSkill, /行为级断言或真实调用链核查/);
     assert.match(refreshedPlanSkill, /已知未测项/);
-    assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准/);
+    assert.match(refreshedPlanSkill, /默认一次呈审，仅真分歧前置澄清/);
+    assert.match(refreshedPlanSkill, /拍板分歧不等同于批准尚未展示的 `plan\.md`/);
+    assert.match(refreshedPlanSkill, /不得提前写成用户已拍板决定/);
+    assert.doesNotMatch(refreshedPlanSkill, /收到下一轮批准|两道确认门分轮流转|工作量或复杂度取舍/);
     assert.ok(forced.created.includes(".agents/skills/tlx-build/SKILL.md"));
     const refreshedBuildSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-build/SKILL.md"), "utf8");
     assert.match(refreshedBuildSkill, /执行 task start 后的切片编码实现时使用/);
@@ -186,6 +189,9 @@ test("default initProject creates cross-host self-contained kit without .agents/
     const refreshedDistillSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-distill/SKILL.md"), "utf8");
     assert.match(refreshedDistillSkill, /watch: \[\]/);
     assert.match(refreshedDistillSkill, /弃选原因与重评前提/);
+    assert.match(refreshedDistillSkill, /宽召回、窄标脏/);
+    assert.match(refreshedDistillSkill, /纯实现或消费端勿入 `watch:`/);
+    assert.match(refreshedDistillSkill, /勿硬凑字数/);
     assert.match(refreshedDistillSkill, /未声明对应治理变更的 `building` 态任务.*`task archive` 后再落盘治理文件/);
     assert.ok(forced.created.includes(".agents/skills/tlx-ui/SKILL.md"));
     const refreshedUiSkill = fs.readFileSync(path.join(repo, ".agents/skills/tlx-ui/SKILL.md"), "utf8");
