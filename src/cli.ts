@@ -27,7 +27,7 @@ import { runCodexHook } from "./hooks/codex.js";
 
 export { parseFlags };
 
-const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.8 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
+const HELP_TEXT = `TrellisX (tlx) 0.2.0-beta.9 — Self-contained AI coding harness (clone & run via \`${REPO_CLI_CMD}\` or global \`tlx\`)
 
 Usage:
   tlx init [--hooks] [--bin-only] [--minimal] [--force] [--codex-hooks]
