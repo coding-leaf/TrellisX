@@ -798,7 +798,7 @@ test("PreInvocation plan-turn snapshot: blocks same-turn create/edit/--large/rep
     preInv(sid, "确认新版 recreate-demo", 0, 16);
     assert.equal(runBridgedStart(["recreate-demo"]).ok, true);
 
-    // 5. Large plan: blocked in same turn even with --large, succeeds next turn with --large
+    // 5. Large plan: blocked in same turn even with --large, succeeds next turn without --large
     const largeTask = createTask(repo, "mega-bridged", "Mega Bridged", sid);
     const megaPlan = [
       "# Plan: Mega Bridged",
@@ -808,8 +808,8 @@ test("PreInvocation plan-turn snapshot: blocks same-turn create/edit/--large/rep
     ].join("\n");
     fs.writeFileSync(path.join(largeTask.absDir, "plan.md"), megaPlan, "utf8");
     assert.equal(runBridgedStart(["mega-bridged", "--large"]).ok, false);
-    preInv(sid, "允许大切片开干", 0, 18);
-    assert.equal(runBridgedStart(["mega-bridged"]).ok, false); // still hits slice scope gate without --large
+    preInv(sid, "确认方案，开始实施", 0, 18);
+    assert.equal(runBridgedStart(["mega-bridged"]).ok, true);
     assert.equal(runBridgedStart(["mega-bridged", "--large"]).ok, true);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });

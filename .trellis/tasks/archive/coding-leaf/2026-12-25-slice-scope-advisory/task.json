@@ -1,0 +1,17 @@
+{
+  "slug": "slice-scope-advisory",
+  "dirName": "2026-12-25-slice-scope-advisory",
+  "title": "切片按独立验收目标划分，文件数量仅提示",
+  "owner": "coding-leaf",
+  "status": "archived",
+  "createdAt": "2026-12-25T12:02:17.351Z",
+  "instanceId": "tsk_bad54ac6e058687f",
+  "baseCommit": "8bcafb1a331d07a5e37590cb5f9c5cfa9b29e3cdd55b218ace95f0d308811bb7",
+  "approvedGovernancePaths": [
+    ".agents/skills/tlx-plan/SKILL.md",
+    ".trellis/spec/guardrails-matrix.md"
+  ],
+  "largeSliceApproved": false,
+  "startedAt": "2026-12-26T01:25:56.428Z",
+  "archivedAt": "2026-12-26T01:29:42.175Z"
+}

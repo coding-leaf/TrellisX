@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -347,7 +347,7 @@ test("flags parsing handles minimal/all/clear/-a, createTask rejects legacy unow
   }
 });
 
-test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sections, and allows explicit --large bypass", () => {
+test("slice scope warns once without blocking start and ignores untouched/deferred sections", () => {
   // 1. Excluded sections/lines (不动区, 留待后续切片, mermaid, .trellis/spec/) must NOT trigger false positives
   const focusedPlan = [
     "# Plan: Focused Slice",
@@ -377,7 +377,7 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
   assert.deepEqual(focusedScope.filePaths, ["http/server.ts", "src/cli.ts", "src/core/task.ts"]);
   assert.equal(focusedScope.treeEntryCount, 0);
 
-  // 1b. Test files and test/tests tree entries are exempted from slice scope quotas via isTestFilePath()
+  // 1b. Test files and test/tests tree entries are exempted from slice scope counts via isTestFilePath()
   const corePlusTestsPlan = [
     "# Plan: Core Slice With Migrated Tests",
     "",
@@ -402,7 +402,7 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
   assert.equal(corePlusTestsScope.filePaths.length, MAX_SLICE_FILES);
   assert.equal(corePlusTestsScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES);
 
-  // 2. Exceeding file threshold blocks startTask; exceeding tree-entry threshold also blocks
+  // 2. Each threshold independently triggers a warning.
   const manyFilesPlan = [
     "# Plan: Too Many Files",
     "",
@@ -420,50 +420,60 @@ test("slice scope soft gate blocks mega-plans, ignores untouched/deferred sectio
     "## 目标与改动",
     "```text",
     "backend/",
-    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 2 }, (_, i) => `├── module-${i + 1}/`),
+    ...Array.from({ length: MAX_SLICE_TREE_ENTRIES + 1 }, (_, i) => `├── module-${i + 1}/`),
     "```",
     "",
   ].join("\n");
   const manyTreeScope = analyzePlanScope(manyTreePlan);
   assert.equal(manyTreeScope.exceedsLimit, true);
-  assert.equal(manyTreeScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES + 2);
+  assert.equal(manyTreeScope.treeEntryCount, MAX_SLICE_TREE_ENTRIES + 1);
 
-  // 3. startTask enforces gate, keeps task in planning when blocked, and accepts --large via API & CLI
+  // 3. Verify CLI output, persisted state, legacy flag compatibility and re-entry.
   const repo = makeTempRepo(false);
   try {
-    const t1 = createTask(repo, "mega-files", "Mega Files", "sess-mega");
-    fs.writeFileSync(path.join(t1.absDir, "plan.md"), manyFilesPlan, "utf8");
-
-    assert.throws(
-      () => startTask(repo, "mega-files", { sessionId: "sess-mega" }),
-      (err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        assert.match(msg, /Slice scope gate blocked "mega-files"/);
-        assert.doesNotMatch(msg, /--large/);
-        return true;
-      },
-    );
-    assert.equal(resolveActiveTask(repo, "mega-files")?.record.status, "planning");
-    assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:planning");
-
-    const startedLarge = startTask(repo, "mega-files", { sessionId: "sess-mega", large: true });
-    assert.equal(startedLarge.record.status, "building");
-    assert.equal(startedLarge.record.largeSliceApproved, true);
-    assert.deepEqual(startedLarge.record.approvedGovernancePaths, []);
-    assert.equal(readSessionState(repo, "sess-mega").lastInjectedStatusSig, "mega-files:building");
-
-    const t2 = createTask(repo, "mega-tree", "Mega Tree", "sess-mega-cli");
-    fs.writeFileSync(path.join(t2.absDir, "plan.md"), manyTreePlan, "utf8");
-
-    const standaloneEnv = { ...process.env };
-    delete standaloneEnv.TLX_SESSION_ID;
-    delete standaloneEnv.CODEX_THREAD_ID;
-    const cliOut = execFileSync(
-      process.execPath,
-      [".trellis/bin/cli.js", "task", "start", "mega-tree", "--large", "--session", "sess-mega-cli"],
-      { cwd: repo, env: standaloneEnv, encoding: "utf8" },
-    );
-    assert.match(cliOut, /Started task: .*mega-tree \(status: building\)/);
+    const env = { ...process.env };
+    delete env.TLX_SESSION_ID;
+    delete env.CODEX_THREAD_ID;
+    const start = (slug: string, ...args: string[]) => {
+      const result = spawnSync(process.execPath,
+        [".trellis/bin/cli.js", "task", "start", slug, "--session", slug, ...args],
+        { cwd: repo, env, encoding: "utf8" },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes("Started task: "));
+      assert.ok(result.stdout.includes(slug + " (status: building)"));
+      assert.doesNotMatch(result.stdout, /Slice scope warning/);
+      return result.stderr;
+    };
+    for (const [slug, plan, files, tree, legacy] of [
+      ["at-limit", corePlusTestsPlan, false, false, false],
+      ["mega-files", manyFilesPlan, true, false, false],
+      ["mega-tree", manyTreePlan, false, true, false],
+      ["mega-both", manyFilesPlan + manyTreePlan, true, true, false],
+      ["mega-legacy", manyFilesPlan, true, false, true],
+    ] as const) {
+      const task = createTask(repo, slug, slug, slug);
+      fs.writeFileSync(path.join(task.absDir, "plan.md"), plan, "utf8");
+      assert.equal(readSessionState(repo, slug).lastInjectedStatusSig, slug + ":planning");
+      const warning = start(slug, ...(legacy ? ["--large"] : []));
+      if (files || tree) {
+        assert.equal(warning.match(/Slice scope warning/g)?.length, 1, warning);
+        assert.equal(warning.includes("13 distinct core file paths"), files);
+        assert.equal(warning.includes("13 directory-tree entries"), tree);
+        assert.match(warning, /threshold: 12/);
+        assert.match(warning, /independently verifiable/);
+        assert.doesNotMatch(warning, /--large/);
+      } else {
+        assert.equal(warning, "");
+      }
+      assert.equal(resolveActiveTask(repo, slug)?.record.status, "building");
+      assert.equal(readSessionState(repo, slug).lastInjectedStatusSig, slug + ":building");
+      assert.equal(resolveActiveTask(repo, slug)?.record.largeSliceApproved, legacy);
+      if (legacy) assert.equal(start(slug), "");
+      const reentered = startTask(repo, slug, { sessionId: slug });
+      assert.equal(reentered.record.largeSliceApproved, legacy);
+      assert.deepEqual(reentered.record.approvedGovernancePaths, []);
+    }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
@@ -689,6 +699,8 @@ test("governance parser & matcher handle Markdown links, bold-colon variants, tr
 
   // Default plan template governance slot parses to empty whitelist, and parenthetical notes with commas/semicolons stay intact
   const defaultTemplate = renderPlanTemplate("Demo");
+  assert.match(defaultTemplate, /独立验收/);
+  assert.doesNotMatch(defaultTemplate, /<= 12/);
   assert.match(defaultTemplate, /- \*\*治理变更\*\*：无（/);
   assert.deepEqual(parseApprovedGovernancePaths(defaultTemplate), []);
   assert.deepEqual(

@@ -417,10 +417,10 @@ export function analyzePlanScope(planText: string): PlanScopeAnalysis {
 
   const reasons: string[] = [];
   if (filePaths.length > MAX_SLICE_FILES) {
-    reasons.push(`references ${filePaths.length} distinct core file paths (excluding tests; soft limit: ${MAX_SLICE_FILES})`);
+    reasons.push(`references ${filePaths.length} distinct core file paths (excluding tests; warning threshold: ${MAX_SLICE_FILES})`);
   }
   if (treeEntryCount > MAX_SLICE_TREE_ENTRIES) {
-    reasons.push(`contains ${treeEntryCount} directory-tree entries (soft limit: ${MAX_SLICE_TREE_ENTRIES})`);
+    reasons.push(`contains ${treeEntryCount} directory-tree entries (warning threshold: ${MAX_SLICE_TREE_ENTRIES})`);
   }
 
   return {
@@ -435,7 +435,7 @@ export function startTask(
   repoRoot: string,
   slugOrDir?: string,
   options: { sessionId?: string; bridgedSessionId?: string; owner?: string; large?: boolean } = {},
-): ActiveTaskEntry {
+): ActiveTaskEntry & { scopeWarning?: string } {
   const found = resolveActiveTask(repoRoot, slugOrDir, options.sessionId, options.owner);
   if (!found) {
     const cli = repoCliCommand(repoRoot);
@@ -455,23 +455,19 @@ export function startTask(
   const planPath = path.join(found.absDir, "plan.md");
   const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, "utf8") : "";
 
-  if (!options.large) {
-    const scope = analyzePlanScope(planText);
-    if (scope.exceedsLimit) {
-      throw new Error(
-        `Slice scope gate blocked "${found.record.slug}": ${found.relDir}/plan.md ${scope.reasons.join(" and ")}. ` +
-          `Split into smaller independently verifiable slices (keep this plan to Slice 1), ` +
-          `or present the scope to the user to decide whether to split or explicitly approve a large slice.`,
-      );
-    }
-  }
-
   const wasPlanning = found.record.status === "planning";
   if (wasPlanning && options.bridgedSessionId) {
     assertPlanTurnReadyForStart(repoRoot, options.bridgedSessionId, found);
   }
 
+  let scopeWarning: string | undefined;
   if (wasPlanning) {
+    const scope = analyzePlanScope(planText);
+    if (scope.exceedsLimit) {
+      scopeWarning =
+        `Slice scope warning: ${found.relDir}/plan.md ${scope.reasons.join(" and ")}. ` +
+        "Check that the slice has one independently verifiable outcome. File count alone does not require splitting.";
+    }
     found.record.approvedGovernancePaths = parseApprovedGovernancePaths(planText);
     found.record.largeSliceApproved = Boolean(options.large);
   }
@@ -484,7 +480,7 @@ export function startTask(
 
   bindSessionToTask(repoRoot, options.sessionId, found.relDir, found.record.slug, found.record.status);
 
-  return found;
+  return scopeWarning ? { ...found, scopeWarning } : found;
 }
 
 function unwrapBalancedOuter(s: string, open: string, close: string): string | null {

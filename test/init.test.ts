@@ -148,6 +148,8 @@ test("default initProject creates cross-host self-contained kit without .agents/
     assert.match(refreshedPlanSkill, /第一步默认直接派只读调研子代理探路/);
     assert.match(refreshedPlanSkill, /开局先核查仓内未归档的活跃任务/);
     assert.match(refreshedPlanSkill, /本次仅针对第一片发起调研并建 task/);
+    assert.match(refreshedPlanSkill, /独立验收/);
+    assert.doesNotMatch(refreshedPlanSkill, /约 12 个|大切片拦截/);
     assert.match(refreshedPlanSkill, /源码可查证的事实通过调研确认/);
     assert.match(refreshedPlanSkill, /优先规划收口复用/);
     assert.match(refreshedPlanSkill, /同步迁移的调用方与既有测试文件/);

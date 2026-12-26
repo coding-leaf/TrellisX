@@ -18,3 +18,4 @@
 | 2026-12-25 | spec-on-demand | Spec 按需浮出与正面 Skill 收口 | [plan.md](2026-12-25-spec-on-demand/plan.md) |
 | 2026-12-25 | guardrails-cleanup | 治理保护、去解锁诱饵与归档验收核账 | [plan.md](2026-12-25-guardrails-cleanup/plan.md) |
 | 2026-12-25 | delivery-audit-gate | 交付核账、禁静默 spec ack 与验收底线（Slice 2） | [plan.md](2026-12-25-delivery-audit-gate/plan.md) |
+| 2026-12-26 | slice-scope-advisory | 切片按独立验收目标划分，文件数量仅提示 | [plan.md](2026-12-25-slice-scope-advisory/plan.md) |

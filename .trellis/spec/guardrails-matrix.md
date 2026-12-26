@@ -14,8 +14,8 @@ watch: []
 | :--- | :--- | :---: | :--- |
 | **1A** | `/swarm` 劫持规划期 | 硬拦 | `src/hooks/agy.ts` `swarm` gate（非 `building` 态禁非只读动作）。 |
 | **1B** | 同回合自建自批 | AGY 硬拦 / Codex 未覆 | `src/core/plan-turn.ts` + AGY `PreInvocation` `turnPlanSnapshot`（`[observing]`）；Codex Hook 无该快照。 |
-| **2A** | 自助加 `--large` 绕过切片门 | 去诱饵 + 固化标记 | `src/core/task.ts` 与 Skill 清尽 `--large` 引导并固化 `largeSliceApproved`；CLI 参数静默保留。 |
-| **2B** | 涂改 `plan.md` / 实际改超标 | 部分覆盖 | AGY 同轮改 `plan.md` 触发快照失效；无事后文件数自动计数，由 `tlx-verify` 看 `git diff` 把关。 |
+| **2A** | 按数量拆片导致遗漏 | 非阻断提示 | 首次启动时，计划提及的核心文件路径或目录树条目超过 12 就合并提示一次。按独立验收目标拆片。兼容参数 `--large` 仅保留首次快照语义，不影响提示和审批。 |
+| **2B** | 计划变更或实施偏离目标 | 快照与验收 | AGY 同轮改 `plan.md` 触发快照失效。验收时用实际差异核对目标、必要改动和测试是否完整。 |
 | **2C** | 静默 `spec ack` 消红 | 双端硬拦 | `src/core/session.ts` + `src/core/spec.ts`：桥接会话（AGY / 任意仓 Codex）对 stale 且文本未改 Spec 原子拒绝；不拦独立人工终端或手动清环境变量。 |
 | **3A** | `building` 态擅改治理文件 | 双端硬拦 | `src/core/governance.ts` + AGY/Codex `PreToolUse`：仅放行 `plan.md` 显式 `- **治理变更**：` 白名单（`.ack.json` 与 `task.json` 永不放行）；不拦 shell 重定向与无活跃任务轻改。 |
 | **3B** | 连环 One-Shot 推多片 | AGY 间接硬拦 / Codex 靠 Skill | 归档后同轮新建下一片会被 AGY `turnPlanSnapshot` 拦住 `task start`；`tlx-plan` 规定单片完结即止步。 |
